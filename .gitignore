@@ -1,0 +1,12 @@
+*.csv
+*.zip
+*.xlsx
+*.geojson
+*.parquet
+*.txt
+*.gdb
+*.gpkg
+__pycache__/
+scripts/.venv
+.env
+/output
