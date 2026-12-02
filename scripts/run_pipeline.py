@@ -19,11 +19,11 @@ Every run writes to output/runs/<YYYYMMDD_HHMMSS>/ and reads nothing from other 
         hpc.csv                                      HPC/JIAF severity (downloaded in step 7)
     staged/    cleaned / standardised
         cod_versions.csv                             COD version table (valid_on, valid_to, admin levels)
-    cod_change/  COD change table built in step 3c for ALL COD countries (only the --iso3 ones when given)
+    cod_change/  COD change table built in step 3c for the OneGMS countries (--iso3: only those; --change-all-countries: all COD countries)
                  (build_cod_change_master_v2.py):
         cod_change_master.csv / .parquet, cod_change_runlog.csv, run_info.json, parts/
         onegms_locations_levels.csv                  OneGMS + OneGMS_AdminLevel, OneGMS_PCode, OneGMS_PCode_Upgraded, OneGMS_locationName in front
-        cod_pcodes.csv                               P-codes + names per country, version and admin level
+        cod_pcodes.csv                               P-codes + names per country, version and admin level (every country in cod_versions.csv)
     curated/   results for people
         onegms_distinct_locations.csv                baseline OneGMS P-codes: distinct fund x template x location
                                                      (step 3b), + the mapping columns after step 6. The mapping is done
@@ -180,11 +180,13 @@ def main():
     ap.add_argument("--reuse-change-table", nargs="?", const="newest", default=None, metavar="PATH",
                     help="step 3c: do NOT build the COD change table. Without PATH: the newest output/cod_change_<ts>/; "
                          "with PATH: that cod_change_master.csv / .parquet or its folder, e.g. an earlier run's "
-                         "<run>/cod_change/ (default: build it for all COD countries, or only the --iso3 ones, "
+                         "<run>/cod_change/ (default: build it for the OneGMS countries, or only the --iso3 ones, "
                          "into <run>/cod_change/)")
     ap.add_argument("--only-compare-with-latest", type=int, choices=[0, 1], default=1,
                     help="change table build: 1 (default) every version -> latest only (fastest); "
                          "0 every older version -> every newer version")
+    ap.add_argument("--change-all-countries", action="store_true",
+                    help="change table build: every COD country on source.coop (default: only countries in OneGMS)")
     ap.add_argument("--change-workers", type=int, default=4, help="change table build: countries in parallel")
     ap.add_argument("--no-download-pcodes", action="store_true",
                     help="never download P-codes from source.coop (a version/level the change table lacks stays missing)")
@@ -231,7 +233,7 @@ def main():
     def stage_pcodes():
         gp = pd.read_csv(run.path("raw/global_pcodes.csv.gz"), dtype=str, keep_default_na=False, encoding="utf-8-sig")
         derived = vt.derive_pcodes(s["change_master"], gp)
-        iso3s = sorted(set(s["og"]["_iso3"]) - {""})
+        iso3s = sorted(set(s["versions"]["iso3"]) - {""})  # every country in cod_versions.csv, not only OneGMS ones
         s["pcodes"], src = vt.collect_pcodes(iso3s, derived, s["versions"], args.refresh_pcodes, args.no_download_pcodes)
         out = write_csv(s["pcodes"], run.path("staged/cod_pcodes.csv"))
         by = {k: sorted(i for i, v in src.items() if v.startswith(k)) for k in ("cache", "change table", "source.coop")}
@@ -298,7 +300,11 @@ def main():
             mode = json.loads(info.read_text(encoding="utf-8")).get("only_compare_with_latest") if info.exists() else None
             print(f"  using existing {cm} (only_compare_with_latest: {mode if mode is not None else 'not recorded'})")
             return {"built": False, "change_table": file_info(cm), "only_compare_with_latest": mode}
-        iso3s = [i.lower() for i in args.iso3]  # empty = every country on source.coop COD-AB
+        # default: only the countries that occur in OneGMS; --iso3 narrows it; --change-all-countries = every COD country
+        if args.change_all_countries:
+            iso3s = [i.lower() for i in args.iso3]  # empty = every country on source.coop COD-AB
+        else:
+            iso3s = [i.lower() for i in args.iso3] or sorted(i.lower() for i in set(s["og"]["_iso3"]) - {""})
         out_dir = run.path("cod_change")
         cmd = [sys.executable, str(Path(__file__).resolve().parent / "build_cod_change_master_v2.py"),
                "--out-dir", str(out_dir), "--only-compare-with-latest", str(args.only_compare_with_latest),
