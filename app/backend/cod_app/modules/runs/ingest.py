@@ -1,7 +1,8 @@
 """Load one pipeline run folder (output/runs/<run_id>) into the database.
 
-Reads manifest.json, curated/onegms_distinct_locations.csv and curated/onegms_cod_mapped.csv. Writes
-cod_run, cod_run_step, cod_location (new identities only), cod_location_result and cod_location_candidate.
+Reads manifest.json, curated/onegms_distinct_locations.csv, staged/onegms_locations_levels.csv (every OneGMS line;
+else curated/onegms_cod_mapped.csv) and curated/onegms_cod_mapped.csv (review counts). Writes
+pcodeppl_runs, pcodeppl_run_steps, pcodeppl_onegms_locations_distinct (new identities only), pcodeppl_run_location_results and pcodeppl_run_location_candidates.
 Also loads the COD reference data the run saw (cod.ingest_cod), the OneGMS line history (ingest_lines) and
 the diff against the previous full run (diff).
 Re-ingesting a run needs replace=True: its results are deleted and loaded again.
@@ -121,6 +122,20 @@ def _dt(v):
 
 def _read(path: Path) -> pd.DataFrame:
     return pd.read_csv(path, dtype=str, keep_default_na=False, na_filter=False, encoding="utf-8-sig")
+
+
+def read_levels(run_dir: Path) -> pd.DataFrame | None:
+    """Every OneGMS line of the run: staged/onegms_locations_levels.csv, else curated/onegms_cod_mapped.csv
+    (which, for a --iso3 run, only holds the mapped countries)."""
+    for rel in ("staged/onegms_locations_levels.csv", "curated/onegms_cod_mapped.csv"):
+        path = run_dir / rel
+        if path.exists():
+            df = _read(path)
+            for c in ("OneGMS_AdminLevel", "OneGMS_PCode", "OneGMS_locationName"):
+                if c not in df:
+                    df[c] = ""
+            return df
+    return None
 
 
 def line_keys(mapped: pd.DataFrame) -> pd.DataFrame:
@@ -243,12 +258,12 @@ def ingest_run(run_dir: str | Path, replace: bool = False) -> dict:
 
     mapped_path = run_dir / "curated" / "onegms_cod_mapped.csv"
     mapped = _read(mapped_path) if mapped_path.exists() else None
+    if mapped is not None and "COD_ManualReview" not in mapped:
+        mapped["COD_ManualReview"] = ""
+    levels = read_levels(run_dir)
     keys = None
-    if mapped is not None:
-        for c in ("OneGMS_AdminLevel", "OneGMS_PCode", "OneGMS_locationName", "COD_ManualReview"):
-            if c not in mapped:
-                mapped[c] = ""
-        keys = line_keys(mapped)
+    if levels is not None:
+        keys = line_keys(levels)
     else:
         dist["line_count"], dist["budget_amount"] = 0, 0.0
     dist["key_hash"] = [key_hash(v) for v in dist[KEY].itertuples(index=False, name=None)]
@@ -268,7 +283,7 @@ def ingest_run(run_dir: str | Path, replace: bool = False) -> dict:
         sources_json=json.dumps(manifest.get("sources", {}), ensure_ascii=False),
         manifest_json=json.dumps(manifest, ensure_ascii=False),
         is_full=not params.get("fund") and not params.get("iso3"),
-        n_lines=len(mapped) if mapped is not None else None, n_locations=len(dist),
+        n_lines=len(levels) if levels is not None else None, n_locations=len(dist),
         n_locations_review=int((dist["COD_ManualReview"] != "").sum()),
         n_lines_review=int((mapped["COD_ManualReview"] != "").sum()) if mapped is not None else None,
         ingested_at=utcnow(), lines_loaded=False,
@@ -342,15 +357,15 @@ def ingest_run(run_dir: str | Path, replace: bool = False) -> dict:
     from .ingest_lines import load_lines
     run.change_build_id, cod_info = load_cod_reference(manifest, run_dir, run_id)
 
-    lines_info = "no onegms_cod_mapped.csv"
+    lines_info = "no onegms_locations_levels.csv"
     if kept_lines is not None:
         run.lines_loaded = True
         run.lines_added, run.lines_changed, run.lines_removed = kept_lines
         lines_info = "kept (newer runs build on them)"
-    elif mapped is not None:
+    elif levels is not None:
         key_hashes = pd.Series([key_hash(v) for v in keys[KEY].itertuples(index=False, name=None)], index=keys.index)
         loc_ids = key_hashes.map(known).where(keys["adminLevel"] != "")
-        if load_lines(run, mapped, loc_ids):
+        if load_lines(run, levels, loc_ids):
             lines_info = f"+{run.lines_added} ~{run.lines_changed} -{run.lines_removed}"
         else:
             lines_info = "skipped: older than the newest loaded run (flask cod rebuild-lines)"
@@ -370,26 +385,22 @@ def ingest_run(run_dir: str | Path, replace: bool = False) -> dict:
 
 
 def rebuild_lines() -> list[tuple[str, str]]:
-    """Clear cod_line and replay every ingested run in order (after loading runs out of order)."""
-    from ..locations.models import Line
+    """Clear pcodeppl_onegms_locations and replay every ingested run in order (after loading runs out of order)."""
+    from ..locations.models import OnegmsLocation
     from .ingest_lines import load_lines
     session = db.session
-    session.execute(delete(Line))
+    session.execute(delete(OnegmsLocation))
     session.execute(update(Run).values(lines_loaded=False, lines_added=None, lines_changed=None, lines_removed=None))
     known = dict(session.execute(select(Location.key_hash, Location.id)).all())
     out = []
     for run in session.execute(select(Run).order_by(Run.id)).scalars().all():
-        path = Path(run.run_dir or "") / "curated" / "onegms_cod_mapped.csv"
-        if not path.exists():
-            out.append((run.id, "no onegms_cod_mapped.csv"))
+        levels = read_levels(Path(run.run_dir or ""))
+        if levels is None:
+            out.append((run.id, "no onegms_locations_levels.csv"))
             continue
-        mapped = _read(path)
-        for c in ("OneGMS_AdminLevel", "OneGMS_PCode", "OneGMS_locationName"):
-            if c not in mapped:
-                mapped[c] = ""
-        keys = line_keys(mapped)
+        keys = line_keys(levels)
         key_hashes = pd.Series([key_hash(v) for v in keys[KEY].itertuples(index=False, name=None)], index=keys.index)
-        load_lines(run, mapped, key_hashes.map(known).where(keys["adminLevel"] != ""))
+        load_lines(run, levels, key_hashes.map(known).where(keys["adminLevel"] != ""))
         session.flush()
         out.append((run.id, f"+{run.lines_added} ~{run.lines_changed} -{run.lines_removed}"))
     session.commit()

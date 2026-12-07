@@ -1,4 +1,4 @@
-"""Alembic env for Flask-Migrate. Version table: cod_alembic_version; only cod_* tables are compared."""
+"""Alembic env for Flask-Migrate. Version table: pcodeppl_alembic_version; only pcodeppl_* tables are compared."""
 from __future__ import annotations
 
 import logging
@@ -14,12 +14,12 @@ logger = logging.getLogger("alembic.env")
 
 db = current_app.extensions["migrate"].db
 target_metadata = db.metadata
-VERSION_TABLE = "cod_alembic_version"
+VERSION_TABLE = "pcodeppl_alembic_version"
 
 
 def include_object(obj, name, type_, reflected, compare_to):
     if type_ == "table":
-        return name.startswith("cod_") and name != VERSION_TABLE
+        return name.startswith("pcodeppl_") and name != VERSION_TABLE
     return True
 
 

@@ -89,9 +89,9 @@ def reset_data_cmd(yes: bool):
     if not yes:
         raise click.UsageError("this deletes all ingested data; pass --yes")
     from ..cod.models import CodChange, CodChangeBuild, CodPcode, CodVersion
-    from ..locations.models import Line, Location, LocationCandidate, LocationResult
+    from ..locations.models import Location, LocationCandidate, LocationResult, OnegmsLocation
     from .models import Run, RunDiff, RunStep
-    for model in (LocationCandidate, RunDiff, LocationResult, Line, RunStep, Run, Location, CodChange,
+    for model in (LocationCandidate, RunDiff, LocationResult, OnegmsLocation, RunStep, Run, Location, CodChange,
                   CodChangeBuild, CodPcode, CodVersion):
         n = db.session.execute(db.delete(model)).rowcount
         click.echo(f"{model.__tablename__}: {n} deleted")

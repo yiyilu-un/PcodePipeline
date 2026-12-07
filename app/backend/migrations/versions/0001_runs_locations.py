@@ -24,7 +24,7 @@ def _audit():
 
 def upgrade():
     op.create_table(
-        "cod_run",
+        "pcodeppl_runs",
         sa.Column("id", sa.Unicode(32), primary_key=True),
         sa.Column("status", sa.Unicode(20), nullable=False),
         sa.Column("started_at", sa.DateTime()),
@@ -43,10 +43,10 @@ def upgrade():
         sa.Column("n_lines_review", sa.Integer()),
         sa.Column("ingested_at", sa.DateTime()),
         *_audit(),
-        sa.PrimaryKeyConstraint("id", name="PK_cod_run"),
+        sa.PrimaryKeyConstraint("id", name="PK_pcodeppl_runs"),
     )
     op.create_table(
-        "cod_run_step",
+        "pcodeppl_run_steps",
         sa.Column("id", sa.Integer(), autoincrement=True),
         sa.Column("run_id", sa.Unicode(32), nullable=False),
         sa.Column("seq", sa.Integer(), nullable=False),
@@ -55,14 +55,14 @@ def upgrade():
         sa.Column("rows", sa.Integer()),
         sa.Column("seconds", sa.Float()),
         sa.Column("details_json", sa.UnicodeText()),
-        sa.PrimaryKeyConstraint("id", name="PK_cod_run_step"),
-        sa.ForeignKeyConstraint(["run_id"], ["cod_run.id"], name="FK_cod_run_step_run", ondelete="CASCADE"),
-        sa.UniqueConstraint("run_id", "seq", name="UQ_cod_run_step_run_seq"),
+        sa.PrimaryKeyConstraint("id", name="PK_pcodeppl_run_steps"),
+        sa.ForeignKeyConstraint(["run_id"], ["pcodeppl_runs.id"], name="FK_pcodeppl_run_steps_run", ondelete="CASCADE"),
+        sa.UniqueConstraint("run_id", "seq", name="UQ_pcodeppl_run_steps_run_seq"),
     )
-    op.create_index("ix_cod_run_step_run_id", "cod_run_step", ["run_id"])
+    op.create_index("ix_pcodeppl_run_steps_run_id", "pcodeppl_run_steps", ["run_id"])
 
     op.create_table(
-        "cod_location",
+        "pcodeppl_onegms_locations_distinct",
         sa.Column("id", sa.Integer(), autoincrement=True),
         sa.Column("key_hash", sa.Unicode(64), nullable=False),
         sa.Column("pooled_fund_id", sa.Integer()),
@@ -76,14 +76,14 @@ def upgrade():
         sa.Column("admin_level", sa.Integer()),
         sa.Column("first_seen_run_id", sa.Unicode(32)),
         sa.Column("last_seen_run_id", sa.Unicode(32)),
-        sa.PrimaryKeyConstraint("id", name="PK_cod_location"),
-        sa.UniqueConstraint("key_hash", name="UQ_cod_location_key_hash"),
+        sa.PrimaryKeyConstraint("id", name="PK_pcodeppl_onegms_locations_distinct"),
+        sa.UniqueConstraint("key_hash", name="UQ_pcodeppl_onegms_locations_distinct_key_hash"),
     )
-    op.create_index("ix_cod_location_pooled_fund_id", "cod_location", ["pooled_fund_id"])
-    op.create_index("ix_cod_location_iso3", "cod_location", ["iso3"])
+    op.create_index("ix_pcodeppl_onegms_locations_distinct_pooled_fund_id", "pcodeppl_onegms_locations_distinct", ["pooled_fund_id"])
+    op.create_index("ix_pcodeppl_onegms_locations_distinct_iso3", "pcodeppl_onegms_locations_distinct", ["iso3"])
 
     op.create_table(
-        "cod_location_result",
+        "pcodeppl_run_location_results",
         sa.Column("id", sa.Integer(), autoincrement=True),
         sa.Column("run_id", sa.Unicode(32), nullable=False),
         sa.Column("location_id", sa.Integer(), nullable=False),
@@ -106,16 +106,16 @@ def upgrade():
         sa.Column("line_count", sa.Integer(), nullable=False),
         sa.Column("budget_amount", sa.Numeric(18, 2), nullable=False),
         sa.Column("result_hash", sa.Unicode(64), nullable=False),
-        sa.PrimaryKeyConstraint("id", name="PK_cod_location_result"),
-        sa.ForeignKeyConstraint(["run_id"], ["cod_run.id"], name="FK_cod_location_result_run", ondelete="CASCADE"),
-        sa.ForeignKeyConstraint(["location_id"], ["cod_location.id"], name="FK_cod_location_result_location"),
-        sa.UniqueConstraint("run_id", "location_id", name="UQ_cod_location_result_run_location"),
+        sa.PrimaryKeyConstraint("id", name="PK_pcodeppl_run_location_results"),
+        sa.ForeignKeyConstraint(["run_id"], ["pcodeppl_runs.id"], name="FK_pcodeppl_run_location_results_run", ondelete="CASCADE"),
+        sa.ForeignKeyConstraint(["location_id"], ["pcodeppl_onegms_locations_distinct.id"], name="FK_pcodeppl_run_location_results_location"),
+        sa.UniqueConstraint("run_id", "location_id", name="UQ_pcodeppl_run_location_results_run_location"),
     )
-    op.create_index("IX_cod_location_result_location", "cod_location_result", ["location_id", "run_id"])
-    op.create_index("IX_cod_location_result_run_review", "cod_location_result", ["run_id", "needs_review"])
+    op.create_index("IX_pcodeppl_run_location_results_location", "pcodeppl_run_location_results", ["location_id", "run_id"])
+    op.create_index("IX_pcodeppl_run_location_results_run_review", "pcodeppl_run_location_results", ["run_id", "needs_review"])
 
     op.create_table(
-        "cod_location_candidate",
+        "pcodeppl_run_location_candidates",
         sa.Column("id", sa.Integer(), autoincrement=True),
         sa.Column("result_id", sa.Integer(), nullable=False),
         sa.Column("seq", sa.Integer(), nullable=False),
@@ -125,16 +125,16 @@ def upgrade():
         sa.Column("a_in_b", sa.Float()),
         sa.Column("b_in_a", sa.Float()),
         sa.Column("similarity", sa.Float()),
-        sa.PrimaryKeyConstraint("id", name="PK_cod_location_candidate"),
-        sa.ForeignKeyConstraint(["result_id"], ["cod_location_result.id"], name="FK_cod_location_candidate_result",
+        sa.PrimaryKeyConstraint("id", name="PK_pcodeppl_run_location_candidates"),
+        sa.ForeignKeyConstraint(["result_id"], ["pcodeppl_run_location_results.id"], name="FK_pcodeppl_run_location_candidates_result",
                                 ondelete="CASCADE"),
     )
-    op.create_index("ix_cod_location_candidate_result_id", "cod_location_candidate", ["result_id"])
+    op.create_index("ix_pcodeppl_run_location_candidates_result_id", "pcodeppl_run_location_candidates", ["result_id"])
 
 
 def downgrade():
-    op.drop_table("cod_location_candidate")
-    op.drop_table("cod_location_result")
-    op.drop_table("cod_location")
-    op.drop_table("cod_run_step")
-    op.drop_table("cod_run")
+    op.drop_table("pcodeppl_run_location_candidates")
+    op.drop_table("pcodeppl_run_location_results")
+    op.drop_table("pcodeppl_onegms_locations_distinct")
+    op.drop_table("pcodeppl_run_steps")
+    op.drop_table("pcodeppl_runs")

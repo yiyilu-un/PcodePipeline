@@ -9,7 +9,7 @@ from ...common.pagination import paginate
 from ...extensions import db
 from ..runs.models import Run
 
-from .models import Line, Location, LocationCandidate, LocationResult
+from .models import Location, LocationCandidate, LocationResult, OnegmsLocation
 
 L, R = Location, LocationResult
 LIST_COLUMNS = {
@@ -115,19 +115,22 @@ def location_detail(location_id: int) -> dict:
 
     from ..runs.ingest_lines import lines_as_of
     as_of = history[0]["run_id"]
-    lines = s.execute(select(Line).where(Line.location_id == location_id, lines_as_of(as_of))
-                      .order_by(Line.budget_amount.desc())).scalars().all()
+    O = OnegmsLocation
+    lines = s.execute(select(O).where(O.location_id == location_id, lines_as_of(as_of))
+                      .order_by(O.budget_amount.desc())).scalars().all()
     return {
         "location": {k: getattr(loc, k) for k in (
             "id", "pooled_fund_id", "pooled_fund_name", "iso3", "location_mapped_code", "location_name", "longitude",
             "latitude", "location_pcode", "admin_level", "first_seen_run_id", "last_seen_run_id")},
         "history": history,
         "lines_as_of": as_of,
-        "lines": [{"line_key": ln.line_key, "chf_project_code": ln.chf_project_code, "organization": ln.organization,
-                   "allocation_year": ln.allocation_year, "allocation_type": ln.allocation_type,
+        "lines": [{"line_key": ln.line_key, "chf_project_code": ln.chf_project_code,
+                   "organization": ln.organization_name, "organization_type": ln.organization_type,
+                   "allocation_year": ln.allocation_year, "allocation_type": ln.allocation_type_name,
                    "project_status": ln.project_status, "cluster_name": ln.cluster_name,
-                   "budget_percent": ln.budget_percent, "budget_amount": float(ln.budget_amount or 0),
-                   "change_type": ln.change_type, "valid_from_run_id": ln.valid_from_run_id} for ln in lines],
+                   "location_path": ln.location_path, "budget_percent": ln.budget_percent,
+                   "budget_amount": float(ln.budget_amount or 0), "change_type": ln.change_type,
+                   "valid_from_run_id": ln.valid_from_run_id} for ln in lines],
     }
 
 

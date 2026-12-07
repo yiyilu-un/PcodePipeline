@@ -73,6 +73,11 @@ def make_run(root: Path, run_id: str, split_resolved: bool, drop_line: bool = Fa
     ]
     if drop_line:
         lines = lines[1:]
+    for ln in lines:
+        ln["CHFProjectCode"] = "CBPF-AFG-23-R-INGO-26924"
+        ln["OrganizationName"] = "Mercy Corps"
+    _write(d / "staged" / "onegms_locations_levels.csv", [c for c in MAPPED_COLS if c != "COD_ManualReview"]
+           + ["OrganizationName"], lines)
     _write(d / "curated" / "onegms_cod_mapped.csv", MAPPED_COLS, lines)
     _write(d / "staged" / "cod_versions.csv", ["iso3", "country_name", "version", "status", "valid_on", "valid_to"],
            [{"iso3": "AFG", "country_name": "Afghanistan", "version": "v01", "status": "HISTORIC",
@@ -154,7 +159,7 @@ def test_ingest_two_runs_and_api(app, tmp_path):
 
 def test_diff_lines_and_cod(app, tmp_path):
     from cod_app.modules.cod.models import CodPcode, CodVersion
-    from cod_app.modules.locations.models import Line
+    from cod_app.modules.locations.models import OnegmsLocation as Line
     c = app.test_client()
     ingest_run(make_run(tmp_path, "20261201_100000", split_resolved=False))
     # run 2: split resolved by map point, one line gone, Hirat's budget changed, new latest COD v05
@@ -192,6 +197,9 @@ def test_diff_lines_and_cod(app, tmp_path):
                         latest="v05"), replace=True)
     assert db.session.query(Line).count() == 4   # 3 from run 1, 1 changed in run 2
     assert db.session.query(Line).filter(Line.valid_to_run_id.is_(None)).count() == 2
+    cur = db.session.query(Line).filter(Line.valid_to_run_id.is_(None), Line.location_beneficiary_id == 3).one()
+    assert (cur.iso3, cur.organization_name, cur.onegms_admin_level, cur.location1_longitude, float(cur.budget_amount))         == ("AFG", "Mercy Corps", 1, "62.2", 250.0)
+    assert cur.location_id == hirat and cur.change_type == "changed"
 
     cod = c.get("/api/cod/countries").get_json()
     assert cod[0]["iso3"] == "AFG" and cod[0]["latest_version"] == "v05" and cod[0]["versions"] == 3

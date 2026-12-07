@@ -55,22 +55,29 @@ The tests run the migrations on a temporary SQLite database and ingest two small
 
 ## Data model
 
+Every table name has the form `pcodeppl_<source>_<entity>`, grouped by where the data comes from:
+- `pcodeppl_onegms_*`: master tables from OneGMS.
+- `pcodeppl_cod_*`: master tables from HDX / COD.
+- `pcodeppl_run_*`: what each pipeline run produced, and how runs compare.
+
+A future master table goes into the group of its source, for example `pcodeppl_hpc_*` for HPC / JIAF. The Alembic version table is `pcodeppl_alembic_version`.
+
 | Table | One row per |
 |---|---|
-| `cod_run` | ingested run (`id` = run folder name), with the manifest, parameters, sources and counts |
-| `cod_run_step` | step in the manifest |
-| `cod_location` | distinct OneGMS location, identified by the hash of `extract_onegms_distinct_locations.KEY`. It is stable across runs. |
-| `cod_location_result` | location × run: mapping, suggested latest P-code, review reason codes, lines and budget, `result_hash` |
-| `cod_location_candidate` | candidate new P-code. These are the `\|`-joined `new_code` / `a_in_b` / … fields, split into rows. |
-| `cod_run_diff` | location that differs between a run and its previous full run. Holds `{field: [old, new]}`, grouped into mapping, review and usage. Unchanged locations are not stored. |
-| `cod_line` | OneGMS line (`LocationBeneficiaryId\|ClusterId`) version, stored as SCD2. A new row is written only when the line changes (`valid_from_run_id` / `valid_to_run_id`). |
-| `cod_version` | COD version per country (HDX), with the run in which it was first seen and the run in which its status changed |
-| `cod_pcode` | P-code per country × version × level. Each version is loaded once; the parent P-code comes from HDX `global_pcodes`. |
-| `cod_change_build`, `cod_change` | change-table folder and its rows (old version → latest), each loaded once |
+| `pcodeppl_onegms_locations` | **Master.** OneGMS line (`LocationBeneficiaryId\|ClusterId`) with every column of `staged/onegms_locations_levels.csv`: the CBPF extract plus `OneGMS_AdminLevel`, `_PCode`, `_PCode_Upgraded` and `_locationName`. Also holds `iso3` and the finest-level `location_id`. It is versioned over runs (SCD2): a new row is written only when the line changes (`valid_from_run_id` / `valid_to_run_id`). The CSV → column map is in `backend/cod_app/modules/locations/onegms_columns.py`. |
+| `pcodeppl_onegms_locations_distinct` | distinct OneGMS location, identified by the hash of `extract_onegms_distinct_locations.KEY`. It is stable across runs. |
+| `pcodeppl_cod_versions` | **Master.** COD version per country (HDX), with the run in which it was first seen and the run in which its status changed |
+| `pcodeppl_cod_pcodes` | **Master.** P-code per country × version × level. Each version is loaded once; the parent P-code comes from HDX `global_pcodes`. |
+| `pcodeppl_cod_change_builds`, `pcodeppl_cod_changes` | **Master.** change-table folder and its rows (old version → latest), each loaded once |
+| `pcodeppl_runs` | ingested run (`id` = run folder name), with the manifest, parameters, sources and counts |
+| `pcodeppl_run_steps` | step in the manifest |
+| `pcodeppl_run_location_results` | location × run: mapping, suggested latest P-code, review reason codes, lines and budget, `result_hash` |
+| `pcodeppl_run_location_candidates` | candidate new P-code. These are the `\|`-joined `new_code` / `a_in_b` / … fields, split into rows. |
+| `pcodeppl_run_diffs` | location that differs between a run and its previous full run. Holds `{field: [old, new]}`, grouped into mapping, review and usage. Unchanged locations are not stored. |
 
 **Location identity.** A location is identified by a hash of the `KEY` values. Decimal numbers are normalised before hashing, because run folders write coordinates both as `34.1531947` and as `34.1531947000`.
 
-**Partial runs.** Runs with `--fund` or `--iso3` never become the "previous run" of another run. They are compared only on what they mapped: the funds present in both runs, limited to the `--iso3` countries.
+**Partial runs.** Runs with `--fund` or `--iso3` never become the "previous run" of another run. They are compared only on what they mapped: the funds present in both runs, limited to the `--iso3` countries. In the OneGMS master table, only a `--fund` run can close lines, and only lines of its own funds. A `--iso3` run still extracts every fund, so it updates the whole table.
 
 Review reasons are parsed from the `COD_ManualReview` text into codes, for example `SPLIT_UNRESOLVED` or `LEVEL_MISSING` (see `REASONS` in `backend/cod_app/modules/runs/ingest.py`).
 

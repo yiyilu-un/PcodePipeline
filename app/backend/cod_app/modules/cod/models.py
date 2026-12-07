@@ -8,8 +8,8 @@ from ...orm.base import db
 
 class CodVersion(db.Model):
     """staged/cod_versions.csv. Updated when a later run sees other values (status, valid_to ...)."""
-    __tablename__ = "cod_version"
-    __table_args__ = (UniqueConstraint("iso3", "version", name="UQ_cod_version_iso3_version"),)
+    __tablename__ = "pcodeppl_cod_versions"
+    __table_args__ = (UniqueConstraint("iso3", "version", name="UQ_pcodeppl_cod_versions_iso3_version"),)
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     iso3 = Column(Unicode(3), nullable=False)
@@ -29,9 +29,9 @@ class CodVersion(db.Model):
 
 class CodPcode(db.Model):
     """staged/cod_pcodes.csv, one row per iso3 x version x level x P-code. A version's P-codes are loaded once."""
-    __tablename__ = "cod_pcode"
-    __table_args__ = (Index("IX_cod_pcode_lookup", "iso3", "version", "level", "pcode"),
-                      Index("IX_cod_pcode_pcode", "pcode"))
+    __tablename__ = "pcodeppl_cod_pcodes"
+    __table_args__ = (Index("IX_pcodeppl_cod_pcodes_lookup", "iso3", "version", "level", "pcode"),
+                      Index("IX_pcodeppl_cod_pcodes_pcode", "pcode"))
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     iso3 = Column(Unicode(3), nullable=False)
@@ -45,7 +45,7 @@ class CodPcode(db.Model):
 
 class CodChangeBuild(db.Model):
     """One change-table folder (output/cod_change_<ts> or <run>/cod_change)."""
-    __tablename__ = "cod_change_build"
+    __tablename__ = "pcodeppl_cod_change_builds"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     path = Column(Unicode(512), nullable=False, unique=True)   # relative to the project output folder
@@ -62,11 +62,11 @@ class CodChangeBuild(db.Model):
 
 
 class CodChange(db.Model):
-    __tablename__ = "cod_change"
-    __table_args__ = (Index("IX_cod_change_lookup", "build_id", "iso3", "adm_level", "old_version", "old_code"),)
+    __tablename__ = "pcodeppl_cod_changes"
+    __table_args__ = (Index("IX_pcodeppl_cod_changes_lookup", "build_id", "iso3", "adm_level", "old_version", "old_code"),)
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    build_id = Column(Integer, ForeignKey("cod_change_build.id", name="FK_cod_change_build", ondelete="CASCADE"),
+    build_id = Column(Integer, ForeignKey("pcodeppl_cod_change_builds.id", name="FK_pcodeppl_cod_change_builds", ondelete="CASCADE"),
                       nullable=False)
     iso3 = Column(Unicode(3), nullable=False)
     adm_level = Column(Integer)

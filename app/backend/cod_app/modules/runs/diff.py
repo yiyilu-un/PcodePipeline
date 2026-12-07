@@ -7,7 +7,7 @@ A location is compared on the fields below. A field change falls in one category
 When either run is partial, only what both runs mapped is compared: funds present in both runs (--fund), and
 only the countries given with --iso3 (a --iso3 run lists every fund but maps only those countries).
 
-The diff of a run against its previous_run_id is stored in cod_run_diff (and counts on cod_run) at ingest;
+The diff of a run against its previous_run_id is stored in pcodeppl_run_diffs (and counts on pcodeppl_runs) at ingest;
 any other pair is computed on request with the same function.
 """
 from __future__ import annotations
