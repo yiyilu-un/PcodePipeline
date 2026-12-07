@@ -1,0 +1,86 @@
+"""COD reference data: versions (HDX metadata), P-codes per version, and change-table builds (old -> latest)."""
+from __future__ import annotations
+
+from sqlalchemy import (Column, DateTime, Float, ForeignKey, Index, Integer, Unicode, UnicodeText, UniqueConstraint)
+
+from ...orm.base import db
+
+
+class CodVersion(db.Model):
+    """staged/cod_versions.csv. Updated when a later run sees other values (status, valid_to ...)."""
+    __tablename__ = "cod_version"
+    __table_args__ = (UniqueConstraint("iso3", "version", name="UQ_cod_version_iso3_version"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    iso3 = Column(Unicode(3), nullable=False)
+    country_name = Column(Unicode(200))
+    version = Column(Unicode(10), nullable=False)
+    status = Column(Unicode(20))                 # LATEST | HISTORIC
+    admin_levels = Column(Unicode(50))
+    admin_level_max = Column(Integer)
+    valid_on = Column(Unicode(10))
+    valid_to = Column(Unicode(10))
+    feature_counts = Column(Unicode(400))
+    issue = Column(Unicode(1000))
+    first_seen_run_id = Column(Unicode(32))
+    last_seen_run_id = Column(Unicode(32))
+    status_changed_run_id = Column(Unicode(32))  # last run where status / valid_to changed (e.g. LATEST -> HISTORIC)
+
+
+class CodPcode(db.Model):
+    """staged/cod_pcodes.csv, one row per iso3 x version x level x P-code. A version's P-codes are loaded once."""
+    __tablename__ = "cod_pcode"
+    __table_args__ = (Index("IX_cod_pcode_lookup", "iso3", "version", "level", "pcode"),
+                      Index("IX_cod_pcode_pcode", "pcode"))
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    iso3 = Column(Unicode(3), nullable=False)
+    version = Column(Unicode(10), nullable=False)
+    level = Column(Integer, nullable=False)
+    pcode = Column(Unicode(100), nullable=False)
+    name = Column(Unicode(1000))
+    parent_pcode = Column(Unicode(100))          # from HDX global_pcodes (latest versions only)
+    first_seen_run_id = Column(Unicode(32))
+
+
+class CodChangeBuild(db.Model):
+    """One change-table folder (output/cod_change_<ts> or <run>/cod_change)."""
+    __tablename__ = "cod_change_build"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    path = Column(Unicode(512), nullable=False, unique=True)   # relative to the project output folder
+    started_at = Column(DateTime)
+    finished_at = Column(DateTime)
+    tau_match = Column(Float)
+    tau_same = Column(Float)
+    only_compare_with_latest = Column(Integer)
+    topo_tools_version = Column(Unicode(20))
+    countries = Column(Integer)
+    n_rows = Column(Integer)
+    run_info_json = Column(UnicodeText)
+    first_used_run_id = Column(Unicode(32))
+
+
+class CodChange(db.Model):
+    __tablename__ = "cod_change"
+    __table_args__ = (Index("IX_cod_change_lookup", "build_id", "iso3", "adm_level", "old_version", "old_code"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    build_id = Column(Integer, ForeignKey("cod_change_build.id", name="FK_cod_change_build", ondelete="CASCADE"),
+                      nullable=False)
+    iso3 = Column(Unicode(3), nullable=False)
+    adm_level = Column(Integer)
+    old_version = Column(Unicode(10))
+    new_version = Column(Unicode(10))
+    comparison_type = Column(Unicode(20))
+    old_valid_on = Column(Unicode(10))
+    new_valid_on = Column(Unicode(10))
+    old_code = Column(Unicode(100))
+    old_name = Column(Unicode(400))
+    new_code = Column(Unicode(100))
+    new_name = Column(Unicode(400))
+    relationship_class = Column(Unicode(20))
+    match_method = Column(Unicode(50))
+    a_in_b = Column(Float)
+    b_in_a = Column(Float)
+    similarity = Column(Float)

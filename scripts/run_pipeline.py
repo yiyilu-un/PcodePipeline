@@ -190,6 +190,9 @@ def main():
     ap.add_argument("--change-workers", type=int, default=4, help="change table build: countries in parallel")
     ap.add_argument("--no-download-pcodes", action="store_true",
                     help="never download P-codes from source.coop (a version/level the change table lacks stays missing)")
+    ap.add_argument("--publish-db", action="store_true",
+                    help="after a successful run, load it into the app database "
+                         "(app/backend: flask cod ingest-run, using app/backend/.venv and app/backend/.env)")
     args = ap.parse_args()
     vt.PCODE_CACHE_ONLY = args.no_download_pcodes
 
@@ -336,6 +339,20 @@ def main():
     run.step("7 add JIAF severity (HPC)", add_jiaf_severity)
     run.finish()
     print(f"\nDone: {run.dir}")
+    if args.publish_db:
+        publish_db(run.dir)
+
+
+def publish_db(run_dir: Path) -> None:
+    """Ingest the run with the web app's CLI. The app has its own venv (no geopandas there, no DB driver here)."""
+    backend = BASE_DIR / "app" / "backend"
+    py = backend / ".venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    if not py.exists():
+        print(f"--publish-db: {py} not found; set up app/backend first (see app/README.md)")
+        return
+    print("\nLoading the run into the app database ...")
+    subprocess.run([str(py), "-m", "flask", "--app", "app", "cod", "ingest-run", str(run_dir)],
+                   cwd=backend, check=True)
 
 
 if __name__ == "__main__":

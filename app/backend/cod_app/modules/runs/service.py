@@ -1,0 +1,164 @@
+"""Read side for runs: list, detail with step timeline and breakdowns, diff between two runs."""
+from __future__ import annotations
+
+import json
+from collections import Counter
+
+from flask import request
+from sqlalchemy import case, func, or_, select
+
+from ...common.errors import BadRequest, NotFound
+from ...common.pagination import page_args
+from ...extensions import db
+from ..locations.models import Location, LocationResult
+from . import diff as diffmod
+from .models import Run, RunStep
+
+RUN_FIELDS = ["id", "status", "started_at", "finished_at", "git_commit", "is_full", "previous_run_id",
+              "n_lines", "n_locations", "n_locations_review", "n_lines_review", "ingested_at", "created_by",
+              "diff_added", "diff_removed", "diff_changed", "diff_mapping_changed", "diff_review_resolved",
+              "diff_review_new", "lines_loaded", "lines_added", "lines_changed", "lines_removed", "change_build_id"]
+
+
+def _iso(v):
+    return v.isoformat() if hasattr(v, "isoformat") else v
+
+
+def run_dict(r: Run) -> dict:
+    return {f: _iso(getattr(r, f)) for f in RUN_FIELDS}
+
+
+def latest_run_id() -> str | None:
+    return db.session.execute(select(Run.id).where(Run.status == "ok").order_by(Run.id.desc())).scalars().first()
+
+
+def get_run(run_id: str) -> Run:
+    run = db.session.get(Run, run_id)
+    if not run:
+        raise NotFound(f"run {run_id} not found")
+    return run
+
+
+def list_runs() -> list[dict]:
+    runs = db.session.execute(select(Run).order_by(Run.id.desc())).scalars().all()
+    return [run_dict(r) for r in runs]
+
+
+def run_detail(run_id: str) -> dict:
+    run = get_run(run_id)
+    steps = db.session.execute(select(RunStep).where(RunStep.run_id == run_id).order_by(RunStep.seq)).scalars().all()
+    s = db.session
+    base = select(LocationResult).where(LocationResult.run_id == run_id).subquery()
+
+    reasons = Counter()
+    for text, n in s.execute(select(base.c.review_reasons, func.count()).group_by(base.c.review_reasons)).all():
+        for code in (text or "").split(","):
+            if code:
+                reasons[code] += n
+    rel = s.execute(select(func.coalesce(base.c.relationship_class, ""), func.count())
+                    .group_by(base.c.relationship_class).order_by(func.count().desc())).all()
+    review_flag = case((base.c.needs_review == True, 1), else_=0)
+    review_lines = case((base.c.needs_review == True, base.c.line_count), else_=0)
+    review_budget = case((base.c.needs_review == True, base.c.budget_amount), else_=0)
+    funds = s.execute(
+        select(Location.pooled_fund_id, Location.pooled_fund_name, Location.iso3,
+               func.count().label("locations"), func.sum(review_flag).label("locations_review"),
+               func.sum(base.c.line_count).label("lines"), func.sum(review_lines).label("lines_review"),
+               func.sum(base.c.budget_amount).label("budget"), func.sum(review_budget).label("budget_review"))
+        .join(base, base.c.location_id == Location.id)
+        .group_by(Location.pooled_fund_id, Location.pooled_fund_name, Location.iso3)
+        .order_by(func.sum(review_budget).desc())
+    ).mappings().all()
+
+    return {
+        **run_dict(run),
+        "python_version": run.python_version, "run_dir": run.run_dir,
+        "params": json.loads(run.params_json or "{}"), "sources": json.loads(run.sources_json or "{}"),
+        "steps": [{"seq": st.seq, "step": st.step, "status": st.status, "rows": st.rows, "seconds": st.seconds,
+                   "details": json.loads(st.details_json or "{}")} for st in steps],
+        "reasons": [{"code": c, "locations": n} for c, n in reasons.most_common()],
+        "relationships": [{"relationship_class": r or "(none)", "locations": n} for r, n in rel],
+        "funds": [{k: (float(v) if k.startswith("budget") and v is not None else v) for k, v in f.items()}
+                  for f in funds],
+        "cod_updates": cod_updates(run),
+        "change_build": change_build(run),
+    }
+
+
+def cod_updates(run: Run) -> list[dict]:
+    """COD versions this run saw for the first time, or whose status / end date changed in this run.
+    Empty for the first ingested run (everything would be 'new')."""
+    from ..cod.models import CodVersion
+    if not run.previous_run_id:
+        return []
+    rows = db.session.execute(select(CodVersion).where(
+        or_(CodVersion.first_seen_run_id == run.id, CodVersion.status_changed_run_id == run.id))
+        .order_by(CodVersion.iso3, CodVersion.version)).scalars().all()
+    return [{"iso3": v.iso3, "country_name": v.country_name, "version": v.version, "status": v.status,
+             "valid_on": v.valid_on, "valid_to": v.valid_to,
+             "change": "new version" if v.first_seen_run_id == run.id else "status / end date changed"}
+            for v in rows]
+
+
+def change_build(run: Run) -> dict | None:
+    from ..cod.models import CodChangeBuild
+    if not run.change_build_id:
+        return None
+    b = db.session.get(CodChangeBuild, run.change_build_id)
+    return {"id": b.id, "path": b.path, "finished_at": _iso(b.finished_at), "tau_match": b.tau_match,
+            "tau_same": b.tau_same, "topo_tools_version": b.topo_tools_version, "n_rows": b.n_rows}
+
+
+# ---------------------------------------------------------------- diff
+
+LOC_FIELDS = ["pooled_fund_id", "pooled_fund_name", "iso3", "location_mapped_code", "admin_level", "location_name",
+              "location_pcode"]
+
+
+def run_diff(run_id: str) -> dict:
+    """Diff of run_id against ?against= (default: its previous run). Filters: change_type, category, field,
+    fund, q. Stored rows are used for the previous run; any other pair is computed now."""
+    b = get_run(run_id)
+    a_id = request.args.get("against") or b.previous_run_id
+    if not a_id:
+        return {"a": None, "b": run_dict(b), "summary": None, "funds": [], "items": [], "total": 0}
+    a = get_run(a_id)
+    if a.id == b.id:
+        raise BadRequest("compare two different runs")
+    older, newer = (a, b) if a.id < b.id else (b, a)
+    stored = newer.id == b.id and older.id == b.previous_run_id and b.diff_added is not None
+    rows = diffmod.stored_diff(b) if stored else diffmod.compute_diff(older.id, newer.id)
+
+    locs = {}
+    ids = [r["location_id"] for r in rows]
+    for i in range(0, len(ids), 1000):
+        for loc in db.session.execute(select(Location).where(Location.id.in_(ids[i:i + 1000]))).scalars():
+            locs[loc.id] = {f: getattr(loc, f) for f in LOC_FIELDS}
+    fund_of = {k: (v["pooled_fund_id"], v["pooled_fund_name"], v["iso3"]) for k, v in locs.items()}
+    summary = diffmod.summarize(rows)
+    funds = diffmod.by_fund(rows, fund_of)
+
+    args = request.args
+    if args.get("change_type"):
+        rows = [r for r in rows if r["change_type"] == args["change_type"]]
+    if args.get("category"):
+        rows = [r for r in rows if args["category"] in r["categories"]]
+    if args.get("field"):
+        rows = [r for r in rows if r["change_type"] == "changed" and args["field"] in r["fields"]]
+    if args.get("transition") == "resolved":
+        rows = [r for r in rows if r["fields"].get("needs_review") == [True, False]]
+    elif args.get("transition") == "new_review":
+        rows = [r for r in rows if r["fields"].get("needs_review") == [False, True]]
+    if args.get("fund"):
+        rows = [r for r in rows if str(locs[r["location_id"]]["pooled_fund_id"]) == args["fund"]]
+    if args.get("q"):
+        q = args["q"].lower()
+        rows = [r for r in rows if q in (locs[r["location_id"]]["location_name"] or "").lower()
+                or q in (locs[r["location_id"]]["location_pcode"] or "").lower()]
+    order = {"added": 1, "removed": 2, "changed": 0}
+    rows.sort(key=lambda r: (order[r["change_type"]], locs[r["location_id"]]["pooled_fund_name"] or "",
+                             locs[r["location_id"]]["location_name"] or ""))
+    page, size = page_args(50)
+    items = [{**r, **locs[r["location_id"]], "id": r["location_id"]} for r in rows[(page - 1) * size: page * size]]
+    return {"a": run_dict(older), "b": run_dict(newer), "stored": stored, "summary": summary, "funds": funds,
+            "items": items, "total": len(rows), "page": page, "page_size": size}

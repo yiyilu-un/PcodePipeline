@@ -10,3 +10,8 @@ __pycache__/
 scripts/.venv
 .env
 /output
+!requirements.txt
+node_modules/
+app/frontend/dist/
+app/backend/.venv/
+.pytest_cache/

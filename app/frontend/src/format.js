@@ -1,0 +1,60 @@
+const nf = new Intl.NumberFormat('en-US')
+const money = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 })
+
+export const num = (v) => (v == null ? '–' : nf.format(v))
+export const usd = (v) => (v == null ? '–' : '$' + money.format(v))
+export const pct = (a, b) => (!b ? '–' : `${Math.round((100 * a) / b)}%`)
+
+export function runLabel(id) {
+  // 20261202_132520 -> 2026-12-02 13:25
+  const m = /^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})/.exec(id || '')
+  return m ? `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}` : id
+}
+
+export function duration(start, end) {
+  if (!start || !end) return '–'
+  const s = Math.round((new Date(end) - new Date(start)) / 1000)
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`
+}
+
+export const REASON_LABELS = {
+  NO_COD: 'No COD for country',
+  NO_PCODE: 'No P-code in row',
+  NO_SOURCE_VERSION: 'No source COD version',
+  VERSION_CONFLICT: 'Source version differs by year',
+  LEVEL_MISSING: 'Admin level missing in latest COD',
+  NOT_IN_LATEST: 'P-code not in latest COD',
+  NO_COMPARISON: 'No version comparison',
+  NO_CHANGE_ROW: 'P-code not in change table',
+  REMOVED: 'Removed',
+  MERGE: 'Merge',
+  SPLIT_UNRESOLVED: 'Split (unresolved)',
+  COMPLEX: 'Complex change',
+  NAME_DIFF: 'Name differs',
+  OTHER: 'Other',
+}
+export const reasonLabel = (c) => REASON_LABELS[c] || c
+
+export const FIELD_LABELS = {
+  pcode_upgraded: 'OneGMS P-code',
+  source_version: 'Source version',
+  latest_version: 'Latest version',
+  old_pcode: 'P-code in source COD',
+  relationship_class: 'Change class',
+  suggested_pcode: 'Suggested P-code',
+  split_pcode: 'Split placed in',
+  n_candidates: 'Candidates',
+  needs_review: 'Needs review',
+  review_reasons: 'Review reasons',
+  line_count: 'Lines',
+  budget_amount: 'Budget',
+}
+export const fieldLabel = (f) => FIELD_LABELS[f] || f
+
+export function fmtValue(field, v) {
+  if (v == null || v === '') return '∅'
+  if (field === 'budget_amount') return usd(v)
+  if (field === 'needs_review') return v ? 'yes' : 'no'
+  if (field === 'review_reasons') return String(v).split(',').map(reasonLabel).join(', ')
+  return String(v)
+}
