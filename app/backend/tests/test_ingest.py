@@ -119,7 +119,7 @@ def test_ingest_two_runs_and_api(app, tmp_path):
                                "lines", "candidates")} == {
         "run_id": "20261201_100000", "previous_run_id": None, "locations": 2, "new_locations": 2,
         "locations_review": 1, "lines": 3, "candidates": 3}
-    assert s1["line_history"] == "+3 ~0 -0" and s1["pcodes_loaded"] == 2 and s1["new_versions"] == 2
+    assert s1["master_tables"] == "lines +3 ~0 -0" and s1["pcodes_loaded"] == 2 and s1["new_versions"] == 2
     with pytest.raises(ValueError):
         ingest_run(r1)
     s2 = ingest_run(r2)
@@ -165,7 +165,7 @@ def test_diff_lines_and_cod(app, tmp_path):
     # run 2: split resolved by map point, one line gone, Hirat's budget changed, new latest COD v05
     s2 = ingest_run(make_run(tmp_path, "20261202_100000", split_resolved=True, drop_line=True, budget="250",
                              latest="v05"))
-    assert s2["line_history"] == "+0 ~1 -1"
+    assert s2["master_tables"] == "lines +0 ~1 -1"
     assert s2["diff"].startswith("+0 -0 ~2") and "review resolved 1" in s2["diff"]
     assert s2["new_versions"] == 1 and s2["changed_versions"] == 1   # v05 new; v04 LATEST -> HISTORIC
     assert db.session.query(CodPcode).count() == 4
@@ -212,8 +212,8 @@ def test_out_of_order_ingest_relinks(app, tmp_path):
     ingest_run(make_run(tmp_path, "20261202_100000", split_resolved=True))
     s = ingest_run(make_run(tmp_path, "20261201_100000", split_resolved=False))
     assert s["relinked_runs"] == "20261202_100000"
-    assert "skipped" in s["line_history"]
+    assert "skipped" in s["master_tables"]
     from cod_app.modules.runs.ingest import rebuild_lines
     from cod_app.modules.runs.models import Run
     assert db.session.get(Run, "20261202_100000").previous_run_id == "20261201_100000"
-    assert dict(rebuild_lines()) == {"20261201_100000": "+3 ~0 -0", "20261202_100000": "+0 ~0 -0"}
+    assert dict(rebuild_lines()) == {"20261201_100000": "lines +3 ~0 -0", "20261202_100000": "lines +0 ~0 -0"}

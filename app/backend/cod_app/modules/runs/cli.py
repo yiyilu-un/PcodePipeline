@@ -23,7 +23,7 @@ def _echo(summary: dict) -> None:
 @click.argument("run", required=False)
 @click.option("--replace", is_flag=True, help="load again if the run is already ingested")
 def ingest_run_cmd(run: str | None, replace: bool):
-    """Load a run folder (path or run id; default: output/latest_run.txt) into the database."""
+    """Load an old run folder that has CSV files (path or run id; default: output/latest_run.txt)."""
     runs_dir = Path(current_app.config["RUNS_DIR"])
     if not run:
         latest = runs_dir.parent / "latest_run.txt"
@@ -37,7 +37,7 @@ def ingest_run_cmd(run: str | None, replace: bool):
 
 @cod_cli.command("ingest-all")
 def ingest_all_cmd():
-    """Ingest every finished run folder not yet in the database, oldest first."""
+    """Load every old run folder (with CSV files) not yet in the database, oldest first."""
     from .ingest_lines import newest_loaded
     from .models import Run
     runs_dir = Path(current_app.config["RUNS_DIR"])
@@ -50,7 +50,7 @@ def ingest_all_cmd():
                 s = ingest_run(path)
             loaded.append(path.name)
             click.echo(f"{path.name}: {s['locations']} locations ({s['new_locations']} new), diff {s['diff']}, "
-                       f"lines {s['line_history']}")
+                       f"{s['master_tables']}")
         except (ValueError, FileNotFoundError) as e:
             db.session.rollback()
             click.echo(f"{path.name}: skipped - {e}")
@@ -76,23 +76,28 @@ def rebuild_diffs_cmd():
 
 @cod_cli.command("rebuild-lines")
 def rebuild_lines_cmd():
-    """Clear the OneGMS line history and replay every ingested run in order."""
-    for run_id, info in rebuild_lines():
-        click.echo(f"{run_id}: {info}")
+    """Clear the SCD2 master tables (OneGMS lines, HPC) and replay every run in order from its folder."""
+    try:
+        for run_id, info in rebuild_lines():
+            click.echo(f"{run_id}: {info}")
+    except ValueError as e:
+        raise click.ClickException(str(e))
 
 
 @cod_cli.command("reset-data")
 @click.option("--yes", is_flag=True, help="confirm")
 def reset_data_cmd(yes: bool):
-    """Delete every ingested row (runs, locations, lines, COD reference). The schema stays.
-    Everything can be loaded again from output/runs with `flask cod ingest-all`."""
+    """Delete every loaded row (runs, locations, master tables, COD reference). The schema stays.
+    Only runs from old CSV run folders can be loaded again (`flask cod ingest-all`); runs the pipeline wrote
+    directly to the database are gone for good."""
     if not yes:
         raise click.UsageError("this deletes all ingested data; pass --yes")
     from ..cod.models import CodChange, CodChangeBuild, CodPcode, CodVersion
+    from ..hpc.models import HpcSeverity
     from ..locations.models import Location, LocationCandidate, LocationResult, OnegmsLocation
-    from .models import Run, RunDiff, RunStep
-    for model in (LocationCandidate, RunDiff, LocationResult, OnegmsLocation, RunStep, Run, Location, CodChange,
-                  CodChangeBuild, CodPcode, CodVersion):
+    from .models import Run, RunDiff, RunStep, TemplateVersion
+    for model in (LocationCandidate, RunDiff, LocationResult, OnegmsLocation, TemplateVersion, RunStep, Run,
+                  Location, HpcSeverity, CodChange, CodChangeBuild, CodPcode, CodVersion):
         n = db.session.execute(db.delete(model)).rowcount
         click.echo(f"{model.__tablename__}: {n} deleted")
     db.session.commit()

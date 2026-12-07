@@ -2,7 +2,10 @@
 
 Web app for the pipeline runs. It shows each run, keeps every run's mapping result in SQL Server (so runs can be compared), and will hold the review workflow.
 
-The pipeline (`scripts/run_pipeline.py`) still does the computing. The app only loads finished runs, using `flask cod ingest-run`.
+The pipeline (`scripts/run_pipeline.py`) does the computing and **writes each run straight into the database**. No CSV files are produced:
+- While the run goes on, it keeps the run and its steps up to date in `pcodeppl_runs` / `pcodeppl_run_steps`.
+- At the end, it writes all results in one transaction (step 8). If that fails, nothing is kept and the run shows status `failed`.
+- The run folder `output/runs/<id>/` keeps only the downloads and caches the steps read from disk (`raw/`, `cod_change/`), plus `manifest.json`.
 
 | Part | Stack |
 |---|---|
@@ -18,21 +21,43 @@ python -m venv .venv
 copy .env.example .env       # then fill DB_PASS (or set DATABASE_URL)
 ```
 
-Create the database once, for example in SSMS or with sqlcmd: `CREATE DATABASE cod_pipeline`. Then run:
+Create the database once, for example in SSMS or with sqlcmd: `CREATE DATABASE cod_pipeline`. Then create or update the tables:
 
 ```powershell
-.\.venv\Scripts\flask --app app db upgrade            # create / update the cod_* tables
-.\.venv\Scripts\flask --app app cod ingest-run        # load output/latest_run.txt
-.\.venv\Scripts\flask --app app cod ingest-run 20261202_132520 --replace
-.\.venv\Scripts\flask --app app cod ingest-all        # every run folder not loaded yet
-.\.venv\Scripts\flask --app app cod rebuild-diffs     # recompute previous run + stored diffs
-.\.venv\Scripts\flask --app app cod rebuild-lines     # replay the OneGMS line history in run order
-.\.venv\Scripts\flask --app app cod reset-data --yes  # delete all ingested data (schema stays)
+.\.venv\Scripts\flask --app app db upgrade
 ```
 
-Runs older than the current pipeline format are skipped and the reason is printed. These are runs without `curated/onegms_distinct_locations.csv`, or whose distinct table has no mapping columns. Runs with status `running` are skipped too.
+The pipeline venv also needs the database packages, because it imports `app/backend/cod_app` and reads the same `.env`:
 
-Use `scripts\run_pipeline.py --publish-db` to run the pipeline and load the run in one go.
+```powershell
+.\scripts\.venv\Scripts\python -m pip install -r scripts\requirements.txt
+```
+
+## Running the pipeline
+
+```powershell
+.\scripts\.venv\Scripts\python scripts\run_pipeline.py --reuse-change-table     # -> database
+.\scripts\.venv\Scripts\python scripts\run_pipeline.py --dry-run                # compute only, CSV files, no database
+.\scripts\.venv\Scripts\python scripts\run_pipeline.py --write-csv              # database + CSV files to look at
+```
+
+The pipeline stops before downloading anything if the database cannot be reached or is not migrated.
+
+## Old run folders (CSV)
+
+Runs made before the pipeline wrote to the database are loaded from their CSV files:
+
+```powershell
+.\.venv\Scripts\flask --app app cod ingest-run 20261202_132520 [--replace]
+.\.venv\Scripts\flask --app app cod ingest-all        # every old run folder not loaded yet
+.\.venv\Scripts\flask --app app cod rebuild-diffs     # recompute previous run + stored diffs
+.\.venv\Scripts\flask --app app cod rebuild-lines     # replay the SCD2 master tables from the run folders
+.\.venv\Scripts\flask --app app cod reset-data --yes  # delete all loaded data (schema stays)
+```
+
+Some folders are skipped, with the reason printed: runs without `curated/onegms_distinct_locations.csv`, runs whose distinct table has no mapping columns, and runs whose status is not `ok`.
+
+These commands are for the transition. `rebuild-lines` refuses to run once the database holds runs that exist only in the database, because their history cannot be replayed from files. `reset-data` deletes those runs for good.
 
 ## Run locally
 
@@ -51,29 +76,34 @@ After `npm run build`, Flask also serves the built UI at http://127.0.0.1:8200.
 cd app\backend; .\.venv\Scripts\python -m pytest -q
 ```
 
-The tests run the migrations on a temporary SQLite database and ingest two small fake runs.
+The tests run the migrations on a temporary SQLite database. They load small fake runs both ways: from CSV run folders, and straight from DataFrames as the pipeline does, including a failed write that must leave nothing behind.
 
 ## Data model
 
 Every table name has the form `pcodeppl_<source>_<entity>`, grouped by where the data comes from:
 - `pcodeppl_onegms_*`: master tables from OneGMS.
 - `pcodeppl_cod_*`: master tables from HDX / COD.
+- `pcodeppl_hpc_*`: master tables from HPC / JIAF.
 - `pcodeppl_run_*`: what each pipeline run produced, and how runs compare.
 
-A future master table goes into the group of its source, for example `pcodeppl_hpc_*` for HPC / JIAF. The Alembic version table is `pcodeppl_alembic_version`.
+A future master table goes into the group of its source. The Alembic version table is `pcodeppl_alembic_version`.
 
 | Table | One row per |
 |---|---|
-| `pcodeppl_onegms_locations` | **Master.** OneGMS line (`LocationBeneficiaryId\|ClusterId`) with every column of `staged/onegms_locations_levels.csv`: the CBPF extract plus `OneGMS_AdminLevel`, `_PCode`, `_PCode_Upgraded` and `_locationName`. Also holds `iso3` and the finest-level `location_id`. It is versioned over runs (SCD2): a new row is written only when the line changes (`valid_from_run_id` / `valid_to_run_id`). The CSV → column map is in `backend/cod_app/modules/locations/onegms_columns.py`. |
+| `pcodeppl_onegms_locations` | **Master.** OneGMS line (`LocationBeneficiaryId\|ClusterId`) with every column of the OneGMS extract plus `OneGMS_AdminLevel`, `_PCode`, `_PCode_Upgraded` and `_locationName`. Also holds `iso3` and the finest-level `location_id`. It is versioned over runs (SCD2): a new row is written only when the line changes (`valid_from_run_id` / `valid_to_run_id`). The column map is in `backend/cod_app/modules/locations/onegms_columns.py`. |
 | `pcodeppl_onegms_locations_distinct` | distinct OneGMS location, identified by the hash of `extract_onegms_distinct_locations.KEY`. It is stable across runs. |
 | `pcodeppl_cod_versions` | **Master.** COD version per country (HDX), with the run in which it was first seen and the run in which its status changed |
 | `pcodeppl_cod_pcodes` | **Master.** P-code per country × version × level. Each version is loaded once; the parent P-code comes from HDX `global_pcodes`. |
 | `pcodeppl_cod_change_builds`, `pcodeppl_cod_changes` | **Master.** change-table folder and its rows (old version → latest), each loaded once |
-| `pcodeppl_runs` | ingested run (`id` = run folder name), with the manifest, parameters, sources and counts |
+| `pcodeppl_hpc_severities` | **Master.** HPC / JIAF severity per plan year × P-code × cluster (`hpc.csv`), versioned over runs (SCD2) |
+| `pcodeppl_runs` | run (`id` = run folder name), with the manifest, parameters, sources, status and counts |
 | `pcodeppl_run_steps` | step in the manifest |
+| `pcodeppl_run_template_versions` | template (fund × LocationMappedCode × allocation year) × run: the COD version the template was matched to (step 5) |
 | `pcodeppl_run_location_results` | location × run: mapping, suggested latest P-code, review reason codes, lines and budget, `result_hash` |
 | `pcodeppl_run_location_candidates` | candidate new P-code. These are the `\|`-joined `new_code` / `a_in_b` / … fields, split into rows. |
 | `pcodeppl_run_diffs` | location that differs between a run and its previous full run. Holds `{field: [old, new]}`, grouped into mapping, review and usage. Unchanged locations are not stored. |
+
+The SCD2 rules shared by the master tables are in `backend/cod_app/orm/scd2.py`.
 
 **Location identity.** A location is identified by a hash of the `KEY` values. Decimal numbers are normalised before hashing, because run folders write coordinates both as `34.1531947` and as `34.1531947000`.
 

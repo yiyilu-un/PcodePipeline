@@ -1,17 +1,17 @@
-"""Load one pipeline run folder (output/runs/<run_id>) into the database.
+"""Write what a pipeline run produced into the database.
 
-Reads manifest.json, curated/onegms_distinct_locations.csv, staged/onegms_locations_levels.csv (every OneGMS line;
-else curated/onegms_cod_mapped.csv) and curated/onegms_cod_mapped.csv (review counts). Writes
-pcodeppl_runs, pcodeppl_run_steps, pcodeppl_onegms_locations_distinct (new identities only), pcodeppl_run_location_results and pcodeppl_run_location_candidates.
-Also loads the COD reference data the run saw (cod.ingest_cod), the OneGMS line history (ingest_lines) and
-the diff against the previous full run (diff).
-Re-ingesting a run needs replace=True: its results are deleted and loaded again.
+load_results(run, RunFrames) takes the run's DataFrames: scripts/run_pipeline.py passes them directly (through
+publish.RunRecorder); ingest_run() reads them from an old run folder written by pipeline versions that produced CSV.
+It writes pcodeppl_onegms_locations_distinct (new identities only), pcodeppl_run_location_results / _candidates,
+pcodeppl_run_template_versions, the COD reference (cod.ingest_cod), the SCD2 master tables (ingest_lines) and the
+diff against the previous full run (diff).
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import re
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -22,7 +22,7 @@ from ...extensions import db
 from ...orm.base import utcnow
 from ..locations.models import Location, LocationCandidate, LocationResult
 from .diff import expected_previous, relink_all, store_diff
-from .models import Run, RunDiff, RunStep
+from .models import Run, RunDiff, RunStep, TemplateVersion
 
 # extract_onegms_distinct_locations.KEY
 KEY = ["PooledFundId", "LocationMappedCode", "LocationName", "LocationLongitude", "LocationLatitude",
@@ -212,88 +212,95 @@ OPTIONAL = ["COD_SourceVersion", "COD_LatestVersion", "COD_OldPCode", *MULTI, "o
             "COD_SplitPCode", "COD_SplitName", "COD_SplitMethod"]
 
 
+@dataclass
+class RunFrames:
+    """Everything a run produced that goes into the database. The pipeline passes its DataFrames directly;
+    ingest_run() reads them from an old run folder. All frames hold strings ("" for empty)."""
+    dist: pd.DataFrame                              # distinct locations + mapping columns (step 6)
+    levels: pd.DataFrame | None = None              # every OneGMS line + OneGMS_* columns (step 3)
+    mapped: pd.DataFrame | None = None              # OneGMS lines + COD_ManualReview (step 6), for review counts
+    versions: pd.DataFrame | None = None            # COD version table (step 2)
+    pcodes: pd.DataFrame | None = None              # COD P-codes per version (step 4)
+    global_pcodes: pd.DataFrame | None = None       # HDX global_pcodes (parents of the latest P-codes)
+    change_dir: Path | None = None                  # change-table folder used (step 3c)
+    template_versions: pd.DataFrame | None = None   # COD version per template (step 5)
+    hpc: pd.DataFrame | None = None                 # HPC / JIAF severity (step 7)
+
+
+def _str(df: pd.DataFrame | None) -> pd.DataFrame | None:
+    return None if df is None else df.fillna("").astype(str)
+
+
 def _delete_run(run: Run) -> None:
     s = db.session
     result_ids = select(LocationResult.id).where(LocationResult.run_id == run.id)
     s.execute(delete(LocationCandidate).where(LocationCandidate.result_id.in_(result_ids)))
     s.execute(delete(LocationResult).where(LocationResult.run_id == run.id))
     s.execute(delete(RunDiff).where(RunDiff.run_id == run.id))
+    s.execute(delete(TemplateVersion).where(TemplateVersion.run_id == run.id))
     s.execute(delete(RunStep).where(RunStep.run_id == run.id))
     s.delete(run)
     s.flush()
 
 
-def ingest_run(run_dir: str | Path, replace: bool = False) -> dict:
-    run_dir = Path(run_dir)
-    manifest_path = run_dir / "manifest.json"
-    if not manifest_path.exists():
-        raise FileNotFoundError(f"{manifest_path} not found")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    run_id = manifest.get("run_id") or run_dir.name
-    if manifest.get("status") != "ok":
-        raise ValueError(f"run {run_id} has status {manifest.get('status')!r}; only finished runs are ingested")
-    dist_path = run_dir / "curated" / "onegms_distinct_locations.csv"
-    if not dist_path.exists():
-        raise ValueError(f"run {run_id} has no curated/onegms_distinct_locations.csv (older pipeline version)")
-    dist = _read(dist_path)
+def apply_manifest(run: Run, manifest: dict, run_dir: Path | None) -> None:
+    """Run metadata and steps from the run manifest (scripts/run_pipeline.py: Run.manifest)."""
+    params = manifest.get("parameters", {})
+    run.status = manifest.get("status") or "running"
+    run.started_at = _dt(manifest.get("started"))
+    run.finished_at = _dt(manifest.get("finished"))
+    run.git_commit = manifest.get("git_commit")
+    run.python_version = manifest.get("python")
+    run.run_dir = str(Path(run_dir).resolve()) if run_dir else None
+    run.params_json = json.dumps(params, ensure_ascii=False, default=str)
+    run.sources_json = json.dumps(manifest.get("sources", {}), ensure_ascii=False, default=str)
+    run.manifest_json = json.dumps(manifest, ensure_ascii=False, default=str)
+    run.is_full = not params.get("fund") and not params.get("iso3")
+    if run.lines_loaded is None:
+        run.lines_loaded = False
+    db.session.execute(delete(RunStep).where(RunStep.run_id == run.id))
+    for i, st in enumerate(manifest.get("steps", [])):
+        details = {k: v for k, v in st.items() if k not in ("step", "status", "rows", "seconds")}
+        db.session.add(RunStep(run_id=run.id, seq=i, step=str(st.get("step", ""))[:200], status=st.get("status"),
+                               rows=_int(st.get("rows")), seconds=_float(st.get("seconds")),
+                               details_json=json.dumps(details, ensure_ascii=False, default=str)))
+
+
+def load_results(run: Run, f: RunFrames, kept_masters: dict | None = None) -> dict:
+    """Write what one run produced: location identities, results + candidates, template versions, COD reference,
+    SCD2 master tables (OneGMS lines, HPC), the diff against the previous run. Does not commit."""
+    session = db.session
+    run_id = run.id
+    dist = _str(f.dist).copy()
     missing = [c for c in REQUIRED if c not in dist]
     if missing:
         raise ValueError(f"run {run_id}: distinct table lacks {', '.join(missing)} (older pipeline version)")
     for c in OPTIONAL:
         if c not in dist:
             dist[c] = ""
+    levels, mapped = _str(f.levels), _str(f.mapped)
+    for df in (levels, mapped):
+        if df is not None:
+            for c in ("OneGMS_AdminLevel", "OneGMS_PCode", "OneGMS_locationName", "COD_ManualReview"):
+                if c not in df:
+                    df[c] = ""
 
-    session = db.session
-    existing = session.get(Run, run_id)
-    if existing and not replace:
-        raise ValueError(f"run {run_id} is already ingested (use --replace to load it again)")
-    kept_lines = None
-    if existing:
-        from .ingest_lines import newest_loaded, undo_lines
-        if existing.lines_loaded and newest_loaded() == run_id:
-            undo_lines(run_id)
-        elif existing.lines_loaded:   # a newer run is built on top of these lines: keep them as they are
-            kept_lines = (existing.lines_added, existing.lines_changed, existing.lines_removed)
-        _delete_run(existing)
-
-    mapped_path = run_dir / "curated" / "onegms_cod_mapped.csv"
-    mapped = _read(mapped_path) if mapped_path.exists() else None
-    if mapped is not None and "COD_ManualReview" not in mapped:
-        mapped["COD_ManualReview"] = ""
-    levels = read_levels(run_dir)
-    keys = None
-    if levels is not None:
-        keys = line_keys(levels)
-    else:
-        dist["line_count"], dist["budget_amount"] = 0, 0.0
+    keys = line_keys(levels) if levels is not None else None
     dist["key_hash"] = [key_hash(v) for v in dist[KEY].itertuples(index=False, name=None)]
     if dist["key_hash"].duplicated().any():
         raise ValueError("distinct table is not unique on KEY")
     if keys is not None:
         dist = dist.merge(line_stats(keys), on="key_hash", how="left")
+    else:
+        dist["line_count"], dist["budget_amount"] = 0, 0.0
     dist["line_count"] = dist["line_count"].fillna(0).astype(int)
     dist["budget_amount"] = dist["budget_amount"].fillna(0.0).round(2)
 
-    params = manifest.get("parameters", {})
-    run = Run(
-        id=run_id, status=manifest["status"], started_at=_dt(manifest.get("started")),
-        finished_at=_dt(manifest.get("finished")), git_commit=manifest.get("git_commit"),
-        python_version=manifest.get("python"), run_dir=str(run_dir.resolve()),
-        params_json=json.dumps(params, ensure_ascii=False),
-        sources_json=json.dumps(manifest.get("sources", {}), ensure_ascii=False),
-        manifest_json=json.dumps(manifest, ensure_ascii=False),
-        is_full=not params.get("fund") and not params.get("iso3"),
-        n_lines=len(levels) if levels is not None else None, n_locations=len(dist),
-        n_locations_review=int((dist["COD_ManualReview"] != "").sum()),
-        n_lines_review=int((mapped["COD_ManualReview"] != "").sum()) if mapped is not None else None,
-        ingested_at=utcnow(), lines_loaded=False,
-    )
-    session.add(run)
-    for i, s in enumerate(manifest.get("steps", [])):
-        details = {k: v for k, v in s.items() if k not in ("step", "status", "rows", "seconds")}
-        session.add(RunStep(run_id=run_id, seq=i, step=str(s.get("step", ""))[:200], status=s.get("status"),
-                            rows=_int(s.get("rows")), seconds=_float(s.get("seconds")),
-                            details_json=json.dumps(details, ensure_ascii=False)))
+    run.n_lines = len(levels) if levels is not None else None
+    run.n_locations = len(dist)
+    run.n_locations_review = int((dist["COD_ManualReview"] != "").sum())
+    run.n_lines_review = int((mapped["COD_ManualReview"] != "").sum()) if mapped is not None else None
+    run.ingested_at = utcnow()
     session.flush()
     run.previous_run_id = expected_previous(run)
 
@@ -350,58 +357,159 @@ def ingest_run(run_dir: str | Path, replace: bool = False) -> dict:
     cand_rows = [{"result_id": rid[loc], **c} for loc, cs in cand_by_loc.items() for c in cs]
     for chunk in _chunks(cand_rows):
         session.execute(insert(LocationCandidate), chunk)
+
+    # ---- COD version per template (step 5)
+    n_templates = load_template_versions(run_id, _str(f.template_versions))
     session.flush()
 
-    # ---- COD reference, line history, diff
+    # ---- COD reference, SCD2 master tables, diff
     from ..cod.ingest_cod import load_cod_reference
-    from .ingest_lines import load_lines
-    run.change_build_id, cod_info = load_cod_reference(manifest, run_dir, run_id)
+    from .ingest_lines import is_out_of_order, load_hpc, load_lines
+    run.change_build_id, cod_info = load_cod_reference(_str(f.versions), _str(f.pcodes), _str(f.global_pcodes),
+                                                       f.change_dir, run_id)
 
-    lines_info = "no onegms_locations_levels.csv"
-    if kept_lines is not None:
-        run.lines_loaded = True
-        run.lines_added, run.lines_changed, run.lines_removed = kept_lines
-        lines_info = "kept (newer runs build on them)"
-    elif levels is not None:
-        key_hashes = pd.Series([key_hash(v) for v in keys[KEY].itertuples(index=False, name=None)], index=keys.index)
-        loc_ids = key_hashes.map(known).where(keys["adminLevel"] != "")
-        if load_lines(run, levels, loc_ids):
-            lines_info = f"+{run.lines_added} ~{run.lines_changed} -{run.lines_removed}"
-        else:
-            lines_info = "skipped: older than the newest loaded run (flask cod rebuild-lines)"
+    if kept_masters is not None:
+        for k, v in kept_masters.items():
+            setattr(run, k, v)
+        masters_info = "kept (newer runs build on them)"
+    elif is_out_of_order(run):
+        run.lines_loaded = False
+        masters_info = "skipped: older than the newest loaded run (flask cod rebuild-lines)"
+    else:
+        if levels is not None:
+            key_hashes = pd.Series([key_hash(v) for v in keys[KEY].itertuples(index=False, name=None)],
+                                   index=keys.index)
+            load_lines(run, levels, key_hashes.map(known).where(keys["adminLevel"] != ""))
+        if f.hpc is not None:
+            load_hpc(run, _str(f.hpc))
+        run.lines_loaded = levels is not None or f.hpc is not None
+        masters_info = (f"lines +{run.lines_added} ~{run.lines_changed} -{run.lines_removed}"
+                        if levels is not None else "no OneGMS lines")
+        if f.hpc is not None:
+            masters_info += f"; hpc +{run.hpc_added} ~{run.hpc_changed} -{run.hpc_removed}"
 
     session.flush()
     diff = store_diff(run)
     relinked = [r for r in relink_all() if r != run_id]
-    session.commit()
     return {"run_id": run_id, "previous_run_id": run.previous_run_id, "locations": len(dist),
             "new_locations": len(new_rows), "locations_review": run.n_locations_review, "lines": run.n_lines,
-            "candidates": len(cand_rows),
+            "candidates": len(cand_rows), "templates": n_templates,
             "diff": (f"+{diff['added']} -{diff['removed']} ~{diff['changed']} "
                      f"(mapping {diff['mapping_changed']}, review resolved {diff['review_resolved']}, "
                      f"new review {diff['review_new']})") if diff else "no previous run",
-            "line_history": lines_info, **cod_info,
+            "master_tables": masters_info, **cod_info,
             "relinked_runs": ", ".join(relinked) or "-"}
 
 
-def rebuild_lines() -> list[tuple[str, str]]:
-    """Clear pcodeppl_onegms_locations and replay every ingested run in order (after loading runs out of order)."""
-    from ..locations.models import OnegmsLocation
-    from .ingest_lines import load_lines
+TEMPLATE_COLUMNS = {
+    "Fund ID": ("pooled_fund_id", "int"), "Pooled fund": ("pooled_fund_name", 200), "ISO3": ("iso3", 3),
+    "AllocationYear": ("allocation_year", "int"), "LocationMappedCode": ("location_mapped_code", 50),
+    "Latest COD version": ("latest_cod_version", 20), "Candidate historical COD version(s)": ("candidate_versions", 200),
+    "Candidate version validity": ("candidate_validity", 1000), "Mapping status": ("mapping_status", 50),
+    "final_cod_version": ("final_cod_version", 50), "Location records": ("location_records", "int"),
+    "pcode_rows": ("pcode_rows", "int"), "Country match rule": ("country_match_rule", 100), "note": ("note", 2000),
+}
+
+
+def load_template_versions(run_id: str, vtab: pd.DataFrame | None) -> int:
+    if vtab is None:
+        return 0
+    rows = []
+    for r in vtab.to_dict("records"):
+        row = {"run_id": run_id}
+        for col, (attr, kind) in TEMPLATE_COLUMNS.items():
+            v = str(r.get(col, "") or "").strip()
+            row[attr] = _int(v) if kind == "int" else (v[:kind] or None)
+        rows.append(row)
+    for chunk in _chunks(rows):
+        db.session.execute(insert(TemplateVersion), chunk)
+    return len(rows)
+
+
+def read_run_folder(run_dir: Path) -> RunFrames:
+    """The frames of an old run folder (pipeline versions that wrote CSV files)."""
+    dist_path = run_dir / "curated" / "onegms_distinct_locations.csv"
+    if not dist_path.exists():
+        raise ValueError(f"run {run_dir.name} has no curated/onegms_distinct_locations.csv (older pipeline version)")
+    opt = lambda rel: _read(run_dir / rel) if (run_dir / rel).exists() else None  # noqa: E731
+    gp = run_dir / "raw" / "global_pcodes.csv.gz"
+    return RunFrames(
+        dist=_read(dist_path), levels=read_levels(run_dir), mapped=opt("curated/onegms_cod_mapped.csv"),
+        versions=opt("staged/cod_versions.csv"), pcodes=opt("staged/cod_pcodes.csv"),
+        global_pcodes=pd.read_csv(gp, dtype=str, keep_default_na=False, na_filter=False) if gp.exists() else None,
+        template_versions=opt("curated/location_master_year_cod_versions.csv"), hpc=opt("raw/hpc.csv"),
+    )
+
+
+def ingest_run(run_dir: str | Path, replace: bool = False) -> dict:
+    """Load an old run folder (written by pipeline versions that produced CSV files)."""
+    from ..cod.ingest_cod import change_folder
+    run_dir = Path(run_dir)
+    manifest_path = run_dir / "manifest.json"
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"{manifest_path} not found")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    run_id = manifest.get("run_id") or run_dir.name
+    if manifest.get("status") != "ok":
+        raise ValueError(f"run {run_id} has status {manifest.get('status')!r}; only finished runs are ingested")
+    frames = read_run_folder(run_dir)
+    frames.change_dir = change_folder(manifest, run_dir)
+
     session = db.session
-    session.execute(delete(OnegmsLocation))
-    session.execute(update(Run).values(lines_loaded=False, lines_added=None, lines_changed=None, lines_removed=None))
+    existing = session.get(Run, run_id)
+    if existing and not replace:
+        raise ValueError(f"run {run_id} is already ingested (use --replace to load it again)")
+    kept = None
+    if existing:
+        from .ingest_lines import newest_loaded, undo_masters
+        if existing.lines_loaded and newest_loaded() == run_id:
+            undo_masters(run_id)
+        elif existing.lines_loaded:   # a newer run is built on top of these rows: keep them as they are
+            kept = {k: getattr(existing, k) for k in MASTER_COUNTS}
+        _delete_run(existing)
+
+    run = Run(id=run_id, lines_loaded=False)
+    session.add(run)
+    apply_manifest(run, manifest, run_dir)
+    summary = load_results(run, frames, kept_masters=kept)
+    session.commit()
+    return summary
+
+
+MASTER_COUNTS = ["lines_loaded", "lines_added", "lines_changed", "lines_removed", "hpc_added", "hpc_changed",
+                 "hpc_removed"]
+
+
+def rebuild_lines() -> list[tuple[str, str]]:
+    """Clear the SCD2 master tables and replay every run in order from its folder (after loading old run folders
+    out of order). Refused when a run's data exists only in the database (runs written directly by the pipeline):
+    their history cannot be replayed from files."""
+    from .ingest_lines import MASTER_MODELS, load_hpc, load_lines
+    session = db.session
+    runs = session.execute(select(Run).order_by(Run.id)).scalars().all()
+    no_files = [r.id for r in runs if r.lines_loaded and read_levels(Path(r.run_dir or "")) is None]
+    if no_files:
+        raise ValueError(f"cannot rebuild: runs {', '.join(no_files)} have no files to replay")
+    for model in MASTER_MODELS:
+        session.execute(delete(model))
+    session.execute(update(Run).values(**{k: (False if k == "lines_loaded" else None) for k in MASTER_COUNTS}))
     known = dict(session.execute(select(Location.key_hash, Location.id)).all())
     out = []
-    for run in session.execute(select(Run).order_by(Run.id)).scalars().all():
-        levels = read_levels(Path(run.run_dir or ""))
+    for run in runs:
+        run_dir = Path(run.run_dir or "")
+        levels = read_levels(run_dir)
         if levels is None:
             out.append((run.id, "no onegms_locations_levels.csv"))
             continue
         keys = line_keys(levels)
         key_hashes = pd.Series([key_hash(v) for v in keys[KEY].itertuples(index=False, name=None)], index=keys.index)
         load_lines(run, levels, key_hashes.map(known).where(keys["adminLevel"] != ""))
+        info = f"lines +{run.lines_added} ~{run.lines_changed} -{run.lines_removed}"
+        if (run_dir / "raw" / "hpc.csv").exists():
+            load_hpc(run, _read(run_dir / "raw" / "hpc.csv"))
+            info += f"; hpc +{run.hpc_added} ~{run.hpc_changed} -{run.hpc_removed}"
+        run.lines_loaded = True
         session.flush()
-        out.append((run.id, f"+{run.lines_added} ~{run.lines_changed} -{run.lines_removed}"))
+        out.append((run.id, info))
     session.commit()
     return out

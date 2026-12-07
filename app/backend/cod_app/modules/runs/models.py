@@ -1,7 +1,8 @@
 """A pipeline run (one output/runs/<run_id> folder) and its steps, as ingested."""
 from __future__ import annotations
 
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, Unicode, UnicodeText, UniqueConstraint
+from sqlalchemy import (Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, Unicode, UnicodeText,
+                        UniqueConstraint)
 
 from ...orm.base import TimestampMixin, db
 
@@ -28,7 +29,7 @@ class Run(TimestampMixin, db.Model):
     ingested_at = Column(DateTime)
     # P2: the change table used, and what changed against previous_run_id
     change_build_id = Column(Integer)
-    lines_loaded = Column(Boolean, nullable=False, default=False)   # pcodeppl_onegms_locations history includes this run
+    lines_loaded = Column(Boolean, nullable=False, default=False)   # the SCD2 master tables include this run
     diff_added = Column(Integer)
     diff_removed = Column(Integer)
     diff_changed = Column(Integer)          # any compared field differs
@@ -38,6 +39,9 @@ class Run(TimestampMixin, db.Model):
     lines_added = Column(Integer)
     lines_changed = Column(Integer)
     lines_removed = Column(Integer)
+    hpc_added = Column(Integer)             # pcodeppl_hpc_severities, same SCD2 rules as the lines
+    hpc_changed = Column(Integer)
+    hpc_removed = Column(Integer)
 
 
 class RunDiff(db.Model):
@@ -68,3 +72,28 @@ class RunStep(db.Model):
     rows = Column(Integer)
     seconds = Column(Float)
     details_json = Column(UnicodeText)   # every other key of the manifest step (counts, outputs, ...)
+
+
+class TemplateVersion(db.Model):
+    """Which COD version each OneGMS template (fund x LocationMappedCode x allocation year) was matched to in a run
+    (step 5, build_onegms_cod_candidate_mapping.build_table). Full snapshot per run."""
+    __tablename__ = "pcodeppl_run_template_versions"
+    __table_args__ = (Index("IX_pcodeppl_run_template_versions_run", "run_id", "pooled_fund_id"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    run_id = Column(Unicode(32), ForeignKey("pcodeppl_runs.id", name="FK_pcodeppl_run_template_versions_run",
+                                            ondelete="CASCADE"), nullable=False)
+    pooled_fund_id = Column(Integer)
+    pooled_fund_name = Column(Unicode(200))
+    iso3 = Column(Unicode(3))
+    allocation_year = Column(Integer)
+    location_mapped_code = Column(Unicode(50))
+    latest_cod_version = Column(Unicode(20))
+    candidate_versions = Column(Unicode(200))
+    candidate_validity = Column(Unicode(1000))
+    mapping_status = Column(Unicode(50))
+    final_cod_version = Column(Unicode(50))
+    location_records = Column(Integer)
+    pcode_rows = Column(Integer)
+    country_match_rule = Column(Unicode(100))
+    note = Column(Unicode(2000))

@@ -1,53 +1,42 @@
 """
-OneGMS -> COD pipeline, one run = one folder.
+OneGMS -> COD pipeline. Results go straight into the database of the app (app/backend, settings in app/backend/.env).
 
-    python scripts/run_pipeline.py                 # all funds, all countries
+    python scripts/run_pipeline.py                 # all funds, all countries -> database
     python scripts/run_pipeline.py --fund MLI86    # one fund (CBPF PoolfundCodeAbbrv)
-    python scripts/run_pipeline.py --iso3 MLI      # map only these countries in step 5 (test)
+    python scripts/run_pipeline.py --iso3 MLI      # map only these countries in step 6 (test)
+    python scripts/run_pipeline.py --dry-run       # compute only: nothing is written to the database (implies --write-csv)
+    python scripts/run_pipeline.py --write-csv     # also write the staged/ and curated/ CSV files, to look at them
     python scripts/run_pipeline.py --no-download-pcodes   # never download P-codes from source.coop
     python scripts/run_pipeline.py --only-compare-with-latest 0   # change table (step 3c): every older -> newer pair
                                                                   # (default 1: every version -> latest only)
     python scripts/run_pipeline.py --reuse-change-table   # skip building: use the newest output/cod_change_<ts>/
     python scripts/run_pipeline.py --reuse-change-table output/runs/<ts>/cod_change   # ... or this one (folder, .csv or .parquet)
 
-Every run writes to output/runs/<YYYYMMDD_HHMMSS>/ and reads nothing from other runs:
+Where things go:
+    database   the run and its steps (pcodeppl_runs, pcodeppl_run_steps), kept up to date while the run goes on;
+               at the end (step 8), in ONE transaction: the OneGMS master table (pcodeppl_onegms_locations, SCD2),
+               distinct locations and their mapping (pcodeppl_run_location_*), COD version per template
+               (pcodeppl_run_template_versions), COD versions / P-codes / change table (pcodeppl_cod_*), HPC severity
+               (pcodeppl_hpc_severities, SCD2) and the diff against the previous run (pcodeppl_run_diffs).
+               A failure rolls the whole step back; the run then shows status failed.
+    output/runs/<YYYYMMDD_HHMMSS>/   downloads and caches the steps read from disk:
+        raw/            data exactly as downloaded (onegms_locations.csv, global_pcodes.csv.gz,
+                        global_admin_boundaries_metadata_historic.csv, hpc.csv) and cod_boundaries/ (split resolution)
+        cod_change/     the COD change table, when step 3c builds it (build_cod_change_master_v2.py)
+        manifest.json   inputs, parameters, git commit, rows and time per step, status (the same as in the database)
+        staged/, curated/   only with --write-csv / --dry-run: the tables as CSV, as earlier pipeline versions wrote them
+                            (staged/onegms_locations_levels.csv, cod_versions.csv, cod_pcodes.csv;
+                             curated/onegms_distinct_locations.csv, location_master_year_cod_versions.csv,
+                             onegms_cod_mapped.csv, onegms_cod_mapped_JIAF.csv)
 
-    raw/       data exactly as downloaded
-        onegms_locations.csv                         CBPF API (LOCATIONS_OneGMS)
-        global_pcodes.csv.gz                         HDX, latest COD version per country (gzip)
-        global_admin_boundaries_metadata_historic.csv  HDX, historic COD versions
-        hpc.csv                                      HPC/JIAF severity (downloaded in step 7)
-    staged/    cleaned / standardised
-        cod_versions.csv                             COD version table (valid_on, valid_to, admin levels)
-    cod_change/  COD change table built in step 3c for the OneGMS countries (--iso3: only those; --change-all-countries: all COD countries)
-                 (build_cod_change_master_v2.py):
-        cod_change_master.csv / .parquet, cod_change_runlog.csv, run_info.json, parts/
-        onegms_locations_levels.csv                  OneGMS + OneGMS_AdminLevel, OneGMS_PCode, OneGMS_PCode_Upgraded, OneGMS_locationName in front
-        cod_pcodes.csv                               P-codes + names per country, version and admin level (every country in cod_versions.csv)
-    curated/   results for people
-        onegms_distinct_locations.csv                baseline OneGMS P-codes: distinct fund x template x location
-                                                     (step 3b), + the mapping columns after step 6. The mapping is done
-                                                     HERE; COD_SourceVersion = final_cod_version of the template
-        location_master_year_cod_versions.csv        candidate + final COD version per template, with note
-        onegms_cod_mapped.csv                        every OneGMS row with the mapping columns (COD_SourceVersion, COD_OldPCode,
-                                                     old_name, new_code, new_name, relationship_class, match_method,
-                                                     a_in_b, b_in_a, similarity, COD_ManualReview), looked up in
-                                                     onegms_distinct_locations.csv (map_onegms_pcodes_to_latest.py)
-        onegms_cod_mapped_JIAF.csv                   the same + Pcode_JIAF, IC_Severity_JIAF, Disaggregation_location_JIAF,
-                                                     AdmLevel_JIAF (from the HPC file, see add_jiaf_severity.py)
-    manifest.json   inputs, parameters, git commit, rows and time per step, status
-
-output/latest_run.txt holds the folder of the last SUCCESSFUL run.
-
-Change table: built in every run for ALL COD countries (step 3c, <run>/cod_change/; --iso3 limits it; slow: topo-tools per country, level and version
-pair). With --reuse-change-table [PATH] the newest output/cod_change_<ts>/cod_change_master.parquet (or PATH) is used instead and
-its path is recorded in the manifest.
+Change table: built in every run for the OneGMS countries (step 3c, <run>/cod_change/; --iso3 limits it; slow:
+topo-tools per country, level and version pair). With --reuse-change-table [PATH] the newest
+output/cod_change_<ts>/cod_change_master.parquet (or PATH) is used instead.
 
 Inputs that are not downloaded each run (recorded in the manifest with their date):
     P-codes       from the change table (older versions) + raw/global_pcodes.csv.gz (latest version);
                   source.coop is used only where the change table lacks a version/admin level
                   (cache output/cod_pcodes_sourcecoop/<iso3>.csv; --refresh-pcodes downloads everything again)
-    The change table is the NEWEST output/cod_change_<ts>/cod_change_master.parquet (or output/cod_change/).
 """
 from __future__ import annotations
 
@@ -74,16 +63,11 @@ import extract_onegms_distinct_locations as distinct  # noqa: E402
 BASE_DIR = Path(__file__).resolve().parent.parent
 RUNS_DIR = BASE_DIR / "output" / "runs"
 LATEST_RUN = BASE_DIR / "output" / "latest_run.txt"
+BACKEND_DIR = BASE_DIR / "app" / "backend"
 
 
 def read_csv(path: Path) -> pd.DataFrame:
     return pd.read_csv(path, dtype=str, keep_default_na=False, encoding="utf-8-sig")
-
-
-def write_csv(df: pd.DataFrame, path: Path) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(path, index=False, encoding="utf-8-sig")
-    return path
 
 
 def git_commit() -> str:
@@ -105,14 +89,29 @@ def file_info(path: Path) -> dict:
             "bytes": st.st_size}
 
 
-class Run:
-    """The run folder and its manifest; the manifest is rewritten after every step."""
+def connect_db():
+    """The app's RunRecorder (app/backend/cod_app/modules/runs/publish.py); fails before any work is done when the
+    database cannot be reached or is not migrated."""
+    sys.path.insert(0, str(BACKEND_DIR))
+    try:
+        from cod_app.modules.runs.publish import RunRecorder
+    except ImportError as e:
+        raise SystemExit(f"Cannot import the app ({e}). Install the database packages into this venv:\n"
+                         f"  pip install -r {BASE_DIR / 'scripts' / 'requirements.txt'}\n"
+                         "or run with --dry-run.")
+    return RunRecorder()
 
-    def __init__(self, args: argparse.Namespace):
+
+class Run:
+    """The run folder and its manifest. The manifest is saved after every step, to manifest.json and (unless
+    --dry-run) to the database."""
+
+    def __init__(self, args: argparse.Namespace, recorder):
         self.id = datetime.now().strftime("%Y%m%d_%H%M%S")
         self.dir = RUNS_DIR / self.id
-        for sub in ("raw", "staged", "curated"):
-            (self.dir / sub).mkdir(parents=True, exist_ok=True)
+        self.write_csv = args.write_csv or args.dry_run
+        self.recorder = recorder
+        (self.dir / "raw").mkdir(parents=True, exist_ok=True)
         self.manifest = {
             "run_id": self.id, "status": "running", "started": datetime.now().isoformat(timespec="seconds"),
             "finished": None, "parameters": vars(args), "git_commit": git_commit(),
@@ -130,14 +129,26 @@ class Run:
     def path(self, rel: str) -> Path:
         return self.dir / rel
 
+    def csv(self, df: pd.DataFrame, rel: str) -> dict:
+        """Write df to <run>/rel only with --write-csv / --dry-run; returns {"output": path} for the step record."""
+        if not self.write_csv:
+            return {}
+        path = self.path(rel)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        df.to_csv(path, index=False, encoding="utf-8-sig")
+        return {"output": str(path)}
+
     def save(self) -> None:
         (self.dir / "manifest.json").write_text(json.dumps(self.manifest, indent=2, default=str), encoding="utf-8")
+        if self.recorder:
+            self.recorder.save(self.manifest, self.dir)
 
     def step(self, name: str, fn):
         """Run fn() -> dict of facts (rows, outputs, ...); record time and status. A failure stops the run."""
         print(f"\n=== {name} ===")
         rec = {"step": name, "status": "running"}
         self.manifest["steps"].append(rec)
+        self.save()
         t0 = time.time()
         try:
             rec.update(fn() or {})
@@ -154,7 +165,8 @@ class Run:
     def finish(self) -> None:
         self.manifest.update({"status": "ok", "finished": datetime.now().isoformat(timespec="seconds")})
         self.save()
-        LATEST_RUN.write_text(str(self.dir), encoding="utf-8")
+        if self.write_csv:
+            LATEST_RUN.write_text(str(self.dir), encoding="utf-8")
 
 
 def resolve_change_table(path: str) -> Path:
@@ -175,7 +187,7 @@ def resolve_change_table(path: str) -> Path:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--fund", default="", help="CBPF PoolfundCodeAbbrv, e.g. MLI86 (default: all funds)")
-    ap.add_argument("--iso3", nargs="*", default=[], help="map only these countries in step 5, e.g. MLI AFG")
+    ap.add_argument("--iso3", nargs="*", default=[], help="map only these countries in step 6, e.g. MLI AFG")
     ap.add_argument("--refresh-pcodes", action="store_true", help="re-download COD P-codes from source.coop")
     ap.add_argument("--reuse-change-table", nargs="?", const="newest", default=None, metavar="PATH",
                     help="step 3c: do NOT build the COD change table. Without PATH: the newest output/cod_change_<ts>/; "
@@ -190,71 +202,96 @@ def main():
     ap.add_argument("--change-workers", type=int, default=4, help="change table build: countries in parallel")
     ap.add_argument("--no-download-pcodes", action="store_true",
                     help="never download P-codes from source.coop (a version/level the change table lacks stays missing)")
-    ap.add_argument("--publish-db", action="store_true",
-                    help="after a successful run, load it into the app database "
-                         "(app/backend: flask cod ingest-run, using app/backend/.venv and app/backend/.env)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="compute only: write nothing to the database; the tables go to staged/ and curated/ as CSV")
+    ap.add_argument("--write-csv", action="store_true",
+                    help="also write the staged/ and curated/ CSV files (for looking at them; the database is the record)")
     args = ap.parse_args()
     vt.PCODE_CACHE_ONLY = args.no_download_pcodes
 
-    run = Run(args)
-    print(f"Run folder: {run.dir}")
+    recorder = None if args.dry_run else connect_db()
+    run = Run(args, recorder)
+    print(f"Run {run.id}: folder {run.dir}" + (" (dry run: nothing is written to the database)" if args.dry_run else ""))
     s: dict = {}  # data passed between steps
 
     def extract_onegms():
         out = run.path("raw/onegms_locations.csv")
         vt.fetch_onegms(args.fund, out)
         s["og_raw"] = read_csv(out)
-        return {"rows": len(s["og_raw"]), "output": str(out)}
+        return {"rows": len(s["og_raw"]), "download": str(out)}
 
     def extract_cod_versions():
         s["versions"] = hdx.build(raw_dir=run.dir / "raw")
         hdx.report(s["versions"])
-        out = write_csv(s["versions"], run.path("staged/cod_versions.csv"))
         return {"rows": len(s["versions"]), "countries": int(s["versions"]["iso3"].nunique()),
-                "rows_with_issue": int((s["versions"]["issue"] != "").sum()), "output": str(out)}
+                "rows_with_issue": int((s["versions"]["issue"] != "").sum()),
+                **run.csv(s["versions"], "staged/cod_versions.csv")}
 
     def stage_onegms():
         s["levels"] = vt.add_level_columns(s["og_raw"])
-        out = write_csv(s["levels"], run.path("staged/onegms_locations_levels.csv"))
-        s["og"] = vt.load_onegms(out)
-        no_iso = int((s["og"]["_iso3"] == "").sum())
+        s["og"] = vt.prepare_onegms(s["levels"])
+        no_iso = int((s["og"]["_iso3"].fillna("") == "").sum())
         if no_iso:
             print(f"WARNING: {no_iso} rows have no ISO3 in CHFProjectCode")
         return {"rows": len(s["og"]), "rows_without_iso3": no_iso,
-                "rows_without_pcode": int(s["og"]["OneGMS_PCode"].fillna("").eq("").sum()), "output": str(out)}
+                "rows_without_pcode": int(s["og"]["OneGMS_PCode"].fillna("").eq("").sum()),
+                **run.csv(s["levels"], "staged/onegms_locations_levels.csv")}
 
     def distinct_locations():
         out_df = distinct.distinct_locations(s["levels"])
         s["dist"] = out_df
-        out = write_csv(out_df, run.path("curated/onegms_distinct_locations.csv"))
         print(f"  {len(s['levels']):,} rows -> {len(out_df):,} distinct locations")
         return {"rows_in": len(s["levels"]), "rows": len(out_df),
                 "fund_templates": int(out_df[["PooledFundId", "LocationMappedCode"]].drop_duplicates().shape[0]),
-                "rows_per_admin_level": out_df["adminLevel"].replace("", "none").value_counts().sort_index().to_dict(),
-                "output": str(out)}
+                "rows_per_admin_level": out_df["adminLevel"].replace("", "none").value_counts().sort_index().to_dict()}
+
+    def change_table():
+        if args.reuse_change_table:
+            cm = mp.CHANGE_MASTER if args.reuse_change_table == "newest" else resolve_change_table(args.reuse_change_table)
+            s["change_master"] = cm
+            info = cm.parent / "run_info.json"
+            mode = json.loads(info.read_text(encoding="utf-8")).get("only_compare_with_latest") if info.exists() else None
+            print(f"  using existing {cm} (only_compare_with_latest: {mode if mode is not None else 'not recorded'})")
+            return {"built": False, "change_table": file_info(cm), "only_compare_with_latest": mode}
+        # default: only the countries that occur in OneGMS; --iso3 narrows it; --change-all-countries = every COD country
+        if args.change_all_countries:
+            iso3s = [i.lower() for i in args.iso3]  # empty = every country on source.coop COD-AB
+        else:
+            iso3s = [i.lower() for i in args.iso3] or sorted(i.lower() for i in set(s["og"]["_iso3"].dropna()) - {""})
+        out_dir = run.path("cod_change")
+        cmd = [sys.executable, str(Path(__file__).resolve().parent / "build_cod_change_master_v2.py"),
+               "--out-dir", str(out_dir), "--only-compare-with-latest", str(args.only_compare_with_latest),
+               "--workers", str(args.change_workers)] + (["--countries", *iso3s] if iso3s else [])
+        print("  " + " ".join(cmd[1:]))
+        subprocess.run(cmd, check=True)
+        s["change_master"] = out_dir / "cod_change_master.parquet"
+        if not s["change_master"].exists():
+            raise FileNotFoundError(f"change table was not written: {s['change_master']}")
+        log = read_csv(out_dir / "cod_change_runlog.csv")
+        return {"built": True, "countries": iso3s or "ALL", "only_compare_with_latest": args.only_compare_with_latest,
+                "runlog_status": log["status"].value_counts().to_dict(), "change_table": file_info(s["change_master"])}
 
     def stage_pcodes():
-        gp = pd.read_csv(run.path("raw/global_pcodes.csv.gz"), dtype=str, keep_default_na=False, encoding="utf-8-sig")
+        s["global_pcodes"] = gp = read_csv(run.path("raw/global_pcodes.csv.gz"))
         derived = vt.derive_pcodes(s["change_master"], gp)
-        iso3s = sorted(set(s["versions"]["iso3"]) - {""})  # every country in cod_versions.csv, not only OneGMS ones
+        iso3s = sorted(set(s["versions"]["iso3"]) - {""})  # every country in the COD version table, not only OneGMS ones
         s["pcodes"], src = vt.collect_pcodes(iso3s, derived, s["versions"], args.refresh_pcodes, args.no_download_pcodes)
-        out = write_csv(s["pcodes"], run.path("staged/cod_pcodes.csv"))
         by = {k: sorted(i for i, v in src.items() if v.startswith(k)) for k in ("cache", "change table", "source.coop")}
         for k, v in by.items():
             print(f"  {k}: {len(v)} countries {v}")
         return {"rows": len(s["pcodes"]), "countries": len(src), "change_table": str(s["change_master"]),
                 "downloaded_from_source_coop": {i: v for i, v in src.items() if v.startswith("source.coop")},
-                "from_change_table": by["change table"], "from_cache": by["cache"], "output": str(out)}
+                "from_change_table": by["change table"], "from_cache": by["cache"],
+                **run.csv(s["pcodes"], "staged/cod_pcodes.csv")}
 
     def version_table():
-        iso3s = sorted(set(s["og"]["_iso3"]) - {""})
+        iso3s = sorted(set(s["og"]["_iso3"].dropna()) - {""})
         cod = s["versions"][s["versions"]["iso3"].isin(iso3s)]
         s["vtab"] = vt.build_table(s["og"], cod, lambda iso: s["pcodes"][s["pcodes"]["iso3"] == iso])
-        out = write_csv(s["vtab"], run.path("curated/location_master_year_cod_versions.csv"))
         print(s["vtab"]["Mapping status"].value_counts().to_string())
         return {"rows": len(s["vtab"]), "mapping_status": s["vtab"]["Mapping status"].value_counts().to_dict(),
                 "low_match_warnings": int(s["vtab"]["note"].fillna("").str.contains("WARNING").sum()),
-                "output": str(out)}
+                **run.csv(s["vtab"], "curated/location_master_year_cod_versions.csv")}
 
     def map_to_latest():
         if not s["change_master"].exists():
@@ -276,83 +313,56 @@ def main():
                     print(f"    splits: {facts['methods']}")
             parts.append(part)
         dist_mapped = pd.concat(parts) if parts else dist.reindex(columns=list(dist.columns) + mp.MAP_COLUMNS).iloc[0:0]
-        # the distinct file keeps every location; countries not mapped (--iso3) have empty COD_* columns
+        # every location is kept; countries not mapped (--iso3) have empty COD_* columns
         rest = dist[~dist["ISO3"].isin(iso3s)].reindex(columns=list(dist.columns) + mp.MAP_COLUMNS)
-        dist_all = pd.concat([dist_mapped, rest]).sort_index()
-        dist_out = write_csv(dist_all, run.path("curated/onegms_distinct_locations.csv"))
+        s["dist_all"] = pd.concat([dist_mapped, rest]).sort_index()
         # b) every OneGMS row looks its distinct location up
         out_df = mp.lookup_to_rows(s["levels"], dist_mapped)
         s["mapped"] = out_df
-        out = write_csv(out_df, run.path("curated/onegms_cod_mapped.csv"))
         mp.print_summary(out_df)
         d_review = dist_mapped["COD_ManualReview"].fillna("")
         review = out_df["COD_ManualReview"].fillna("")
+        out_d = run.csv(s["dist_all"], "curated/onegms_distinct_locations.csv")
+        out_m = run.csv(out_df, "curated/onegms_cod_mapped.csv")
         return {"distinct_rows": len(dist_mapped), "distinct_manual_review": int((d_review != "").sum()),
                 "rows": len(out_df), "countries": iso3s, "rows_manual_review": int((review != "").sum()),
-                "splits_by_point": splits, "output_distinct": str(dist_out), "output": str(out)}
+                "splits_by_point": splits,
+                **({"output_distinct": out_d["output"], "output": out_m["output"]} if out_d else {})}
+
+    def add_jiaf_severity():
+        path = jiaf.download_hpc(run.path("raw/hpc.csv"))
+        s["hpc"] = read_csv(path)
+        lookup = jiaf.hpc_lookup(path)
+        out_df = jiaf.add_jiaf(s["mapped"], lookup)
+        n = int((out_df["Pcode_JIAF"] != "").sum())
+        print(f"  {n} of {len(out_df)} rows got a JIAF severity")
+        return {"rows": len(out_df), "rows_with_jiaf": n, "hpc_rows": len(s["hpc"]), "hpc_pcodes": len(lookup),
+                "hpc_source": jiaf.HPC_URL, **run.csv(out_df, "curated/onegms_cod_mapped_JIAF.csv")}
+
+    def publish():
+        from cod_app.modules.runs.ingest import RunFrames
+        frames = RunFrames(dist=s["dist_all"], levels=s["levels"], mapped=s["mapped"], versions=s["versions"],
+                           pcodes=s["pcodes"], global_pcodes=s["global_pcodes"], change_dir=s["change_master"].parent,
+                           template_versions=s["vtab"], hpc=s["hpc"])
+        summary = recorder.publish(run.manifest, run.dir, frames)
+        for k, v in summary.items():
+            print(f"  {k:>20}: {v}")
+        return {k: v for k, v in summary.items() if k != "run_id"}
 
     run.step("1 extract OneGMS (CBPF API)", extract_onegms)
     run.step("2 extract COD versions (HDX)", extract_cod_versions)
     run.step("3 stage OneGMS (admin level + P-code)", stage_onegms)
     run.step("3b distinct OneGMS locations (baseline P-codes)", distinct_locations)
-    def change_table():
-        if args.reuse_change_table:
-            cm = mp.CHANGE_MASTER if args.reuse_change_table == "newest" else resolve_change_table(args.reuse_change_table)
-            s["change_master"] = cm
-            info = cm.parent / "run_info.json"
-            mode = json.loads(info.read_text(encoding="utf-8")).get("only_compare_with_latest") if info.exists() else None
-            print(f"  using existing {cm} (only_compare_with_latest: {mode if mode is not None else 'not recorded'})")
-            return {"built": False, "change_table": file_info(cm), "only_compare_with_latest": mode}
-        # default: only the countries that occur in OneGMS; --iso3 narrows it; --change-all-countries = every COD country
-        if args.change_all_countries:
-            iso3s = [i.lower() for i in args.iso3]  # empty = every country on source.coop COD-AB
-        else:
-            iso3s = [i.lower() for i in args.iso3] or sorted(i.lower() for i in set(s["og"]["_iso3"]) - {""})
-        out_dir = run.path("cod_change")
-        cmd = [sys.executable, str(Path(__file__).resolve().parent / "build_cod_change_master_v2.py"),
-               "--out-dir", str(out_dir), "--only-compare-with-latest", str(args.only_compare_with_latest),
-               "--workers", str(args.change_workers)] + (["--countries", *iso3s] if iso3s else [])
-        print("  " + " ".join(cmd[1:]))
-        subprocess.run(cmd, check=True)
-        s["change_master"] = out_dir / "cod_change_master.parquet"
-        if not s["change_master"].exists():
-            raise FileNotFoundError(f"change table was not written: {s['change_master']}")
-        log = read_csv(out_dir / "cod_change_runlog.csv")
-        return {"built": True, "countries": iso3s or "ALL", "only_compare_with_latest": args.only_compare_with_latest,
-                "runlog_status": log["status"].value_counts().to_dict(), "change_table": file_info(s["change_master"])}
-
     run.step("3c COD change table (existing or built)", change_table)
     run.manifest["sources"]["change_table"] = file_info(s["change_master"])
     run.step("4 stage COD P-codes (change table + HDX; source.coop only for gaps)", stage_pcodes)
     run.step("5 candidate + final COD version", version_table)
-    def add_jiaf_severity():
-        hpc = jiaf.download_hpc(run.path("raw/hpc.csv"))
-        lookup = jiaf.hpc_lookup(hpc)
-        out_df = jiaf.add_jiaf(s["mapped"], lookup)
-        out = write_csv(out_df, run.path("curated/onegms_cod_mapped_JIAF.csv"))
-        n = int((out_df["Pcode_JIAF"] != "").sum())
-        print(f"  {n} of {len(out_df)} rows got a JIAF severity")
-        return {"rows": len(out_df), "rows_with_jiaf": n, "hpc_pcodes": len(lookup), "hpc_source": jiaf.HPC_URL,
-                "output": str(out)}
-
     run.step("6 map distinct locations to latest COD + look up every OneGMS row", map_to_latest)
     run.step("7 add JIAF severity (HPC)", add_jiaf_severity)
+    if recorder:
+        run.step("8 write the run to the database", publish)
     run.finish()
-    print(f"\nDone: {run.dir}")
-    if args.publish_db:
-        publish_db(run.dir)
-
-
-def publish_db(run_dir: Path) -> None:
-    """Ingest the run with the web app's CLI. The app has its own venv (no geopandas there, no DB driver here)."""
-    backend = BASE_DIR / "app" / "backend"
-    py = backend / ".venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
-    if not py.exists():
-        print(f"--publish-db: {py} not found; set up app/backend first (see app/README.md)")
-        return
-    print("\nLoading the run into the app database ...")
-    subprocess.run([str(py), "-m", "flask", "--app", "app", "cod", "ingest-run", str(run_dir)],
-                   cwd=backend, check=True)
+    print(f"\nDone: run {run.id}" + ("" if recorder else f" (dry run; CSV files in {run.dir})"))
 
 
 if __name__ == "__main__":

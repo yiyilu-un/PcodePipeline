@@ -1,5 +1,6 @@
 """Load COD reference data seen by a run: versions, P-codes (per iso3 x version x level, once) and the change table
-the run used (once per change-table folder)."""
+the run used (once per change-table folder). Inputs are the run's DataFrames (from the pipeline in memory, or read
+from an old run folder); the change table is read from its folder, which is a file cache shared by runs."""
 from __future__ import annotations
 
 import json
@@ -9,6 +10,7 @@ from pathlib import Path
 import pandas as pd
 from sqlalchemy import insert, select
 
+from ...config import PROJECT_DIR
 from ...extensions import db
 from .models import CodChange, CodChangeBuild, CodPcode, CodVersion
 
@@ -36,17 +38,20 @@ def _insert(model, rows: list[dict], n: int = 2000) -> None:
         db.session.execute(insert(model), rows[i:i + n])
 
 
+OUTPUT_DIR = PROJECT_DIR / "output"   # change-table builds are keyed by their path relative to this
+
+
 # ---------------------------------------------------------------- versions
 
 VERSION_FIELDS = ["country_name", "status", "admin_levels", "admin_level_max", "valid_on", "valid_to",
                   "feature_counts", "issue"]
 
 
-def load_versions(run_dir: Path, run_id: str) -> dict:
-    path = run_dir / "staged" / "cod_versions.csv"
-    if not path.exists():
+def load_versions(df: pd.DataFrame | None, run_id: str) -> dict:
+    """df: the COD version table (staged/cod_versions.csv; build_cod_versions_hdx.build)."""
+    if df is None:
         return {"versions": 0}
-    df = _read(path)
+    df = df.fillna("").astype(str)
     existing = {(v.iso3, v.version): v for v in db.session.execute(select(CodVersion)).scalars()}
     new, changed = 0, 0
     for r in df.to_dict("records"):
@@ -76,11 +81,12 @@ def load_versions(run_dir: Path, run_id: str) -> dict:
 
 # ---------------------------------------------------------------- P-codes
 
-def load_pcodes(run_dir: Path, run_id: str) -> dict:
-    path = run_dir / "staged" / "cod_pcodes.csv"
-    if not path.exists():
+def load_pcodes(df: pd.DataFrame | None, global_pcodes: pd.DataFrame | None, run_id: str) -> dict:
+    """df: P-codes per iso3 x version x level (staged/cod_pcodes.csv; build_onegms_cod_candidate_mapping.collect_pcodes).
+    global_pcodes: HDX global_pcodes (raw/global_pcodes.csv.gz), only for the parent P-codes."""
+    if df is None:
         return {"pcodes_loaded": 0}
-    df = _read(path)
+    df = df.fillna("").astype(str)
     df["iso3"] = df["iso3"].str.upper()
     have = set(db.session.execute(select(CodPcode.iso3, CodPcode.version, CodPcode.level).distinct()).all())
     df["_lvl"] = pd.to_numeric(df["level"], errors="coerce")
@@ -92,10 +98,8 @@ def load_pcodes(run_dir: Path, run_id: str) -> dict:
         return {"pcodes_loaded": 0}
 
     parents: dict = {}
-    gp = run_dir / "raw" / "global_pcodes.csv.gz"
-    if gp.exists():
-        g = pd.read_csv(gp, dtype=str, keep_default_na=False, na_filter=False,
-                        usecols=["Location", "Admin Level", "P-Code", "Parent P-Code", "Version"])
+    if global_pcodes is not None:
+        g = global_pcodes.fillna("").astype(str)
         parents = {(a.upper(), v, _int(l), p): pp for a, l, p, pp, v in
                    zip(g["Location"], g["Admin Level"], g["P-Code"], g["Parent P-Code"], g["Version"])}
     rows = [{"iso3": i[:3], "version": v, "level": int(l), "pcode": p[:100], "name": (n or "")[:1000] or None,
@@ -129,11 +133,11 @@ def _build_key(folder: Path, output_dir: Path) -> str:
         return folder.resolve().as_posix()
 
 
-def load_change_build(manifest: dict, run_dir: Path, run_id: str) -> tuple[int | None, dict]:
-    folder = change_folder(manifest, run_dir)
+def load_change_build(folder: Path | None, run_id: str) -> tuple[int | None, dict]:
+    """folder: the change-table folder the run used (cod_change_master.csv inside)."""
     if folder is None or not (folder / "cod_change_master.csv").exists():
         return None, {"change_build": "not found"}
-    key = _build_key(folder, run_dir.parent.parent)
+    key = _build_key(folder, OUTPUT_DIR)
     b = db.session.execute(select(CodChangeBuild).where(CodChangeBuild.path == key)).scalar_one_or_none()
     if b:
         b.first_used_run_id = min(b.first_used_run_id or run_id, run_id)
@@ -166,10 +170,12 @@ def load_change_build(manifest: dict, run_dir: Path, run_id: str) -> tuple[int |
     return b.id, {"change_build": key, "change_rows_loaded": len(rows)}
 
 
-def load_cod_reference(manifest: dict, run_dir: Path, run_id: str) -> tuple[int | None, dict]:
+def load_cod_reference(versions: pd.DataFrame | None, pcodes: pd.DataFrame | None,
+                       global_pcodes: pd.DataFrame | None, change_dir: Path | None,
+                       run_id: str) -> tuple[int | None, dict]:
     out = {}
-    out.update(load_versions(run_dir, run_id))
-    out.update(load_pcodes(run_dir, run_id))
-    build_id, info = load_change_build(manifest, run_dir, run_id)
+    out.update(load_versions(versions, run_id))
+    out.update(load_pcodes(pcodes, global_pcodes, run_id))
+    build_id, info = load_change_build(change_dir, run_id)
     out.update(info)
     return build_id, out

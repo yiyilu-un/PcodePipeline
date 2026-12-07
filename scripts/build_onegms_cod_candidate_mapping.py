@@ -205,7 +205,13 @@ def upgrade_pcodes(fund: pd.Series, level: pd.Series, code: pd.Series) -> pd.Ser
 
 
 def load_onegms(path: Path) -> pd.DataFrame:
-    d = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
+    return prepare_onegms(pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""]))
+
+
+def prepare_onegms(d: pd.DataFrame) -> pd.DataFrame:
+    """OneGMS rows (str; "" or NaN for empty) + _csv_row, _token, _iso3, _master_year. Empty strings become NaN, as
+    load_onegms reads them from a file."""
+    d = d.replace("", float("nan"))
     # CSV row number as in a spreadsheet: header = row 1, first record = row 2
     d["_csv_row"] = range(2, len(d) + 2)
     d["_token"] = d["CHFProjectCode"].map(code_token)

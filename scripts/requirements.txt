@@ -1,0 +1,14 @@
+# pipeline (scripts/)
+pandas
+geopandas
+pyogrio
+shapely
+openpyxl
+duckdb
+topo-tools
+# writing runs to the app database (scripts/run_pipeline.py imports app/backend/cod_app)
+flask
+flask-sqlalchemy
+flask-migrate
+pyodbc
+python-dotenv
