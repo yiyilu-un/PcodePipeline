@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
@@ -8,9 +8,14 @@ import { num } from '../format'
 
 export default function CodPage() {
   const nav = useNavigate()
+  const queryClient = useQueryClient()
   const [q, setQ] = useState('')
   const [onlyUsed, setOnlyUsed] = useState(true)
   const { data = [], isLoading, error } = useQuery({ queryKey: ['cod-countries'], queryFn: api.codCountries })
+  const sync = useMutation({
+    mutationFn: api.syncCod,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['cod-countries'] }),
+  })
   const rows = data.filter((c) => (!onlyUsed || c.onegms_locations > 0)
     && (!q || `${c.iso3} ${c.country_name}`.toLowerCase().includes(q.toLowerCase())))
 
@@ -27,8 +32,13 @@ export default function CodPage() {
 
   return (
     <div className="page">
-      <h1>COD versions</h1>
+      <h1>COD versions <button onClick={() => sync.mutate()} disabled={sync.isPending}>{sync.isPending ? 'Syncing…' : 'Sync latest'}</button></h1>
       <p className="lead">COD-AB versions per country (HDX), as seen by the ingested runs, with P-codes and the change table.</p>
+      <p className="muted small">Manual sync refreshes HDX version metadata and current P-codes. Change tables are rebuilt only by a full pipeline run.</p>
+      {sync.isSuccess && (
+        <p className="sync-ok">Sync completed: {num(sync.data.versions)} versions across {num(sync.data.countries)} countries; {num(sync.data.pcodes_loaded)} current P-codes loaded.</p>
+      )}
+      <ErrorBox error={sync.error} />
       <div className="filters">
         <label className="grow">Search<input value={q} onChange={(e) => setQ(e.target.value)} placeholder="ISO3 or country" /></label>
         <label className="check"><input type="checkbox" checked={onlyUsed} onChange={(e) => setOnlyUsed(e.target.checked)} /> Only countries in OneGMS</label>

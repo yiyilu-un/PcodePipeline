@@ -1,12 +1,13 @@
 """COD reference: countries and their versions, P-codes per version, change-table rows."""
-from flask import jsonify, request
+from flask import current_app, jsonify, request
 from sqlalchemy import func, or_, select
 
-from ...common.errors import NotFound
+from ...common.errors import ApiError, NotFound
 from ...common.pagination import paginate
 from ...extensions import db
 from . import bp
 from .models import CodChange, CodChangeBuild, CodPcode, CodVersion
+from .sync import sync_cod_reference, sync_country_pcodes
 
 VERSION_FIELDS = ["iso3", "country_name", "version", "status", "admin_levels", "admin_level_max", "valid_on",
                   "valid_to", "feature_counts", "issue", "first_seen_run_id", "last_seen_run_id",
@@ -38,6 +39,28 @@ def countries():
                     "pcodes_latest": pcodes.get((iso3, latest.version), 0),
                     "onegms_locations": used.get(iso3, 0), "issues": sum(1 for v in vs if v.issue)})
     return jsonify(sorted(out, key=lambda c: (-c["onegms_locations"], c["iso3"])))
+
+
+@bp.post("/sync")
+def sync():
+    """Manually refresh COD versions and current P-codes from HDX, without a pipeline run."""
+    try:
+        return jsonify(sync_cod_reference())
+    except Exception as e:
+        current_app.logger.exception("manual COD sync failed")
+        status = 409 if "already running" in str(e) else 502
+        raise ApiError(f"COD sync failed: {e}", status) from e
+
+
+@bp.post("/countries/<iso3>/pcodes/sync")
+def sync_pcodes(iso3: str):
+    """Refresh one country's P-codes from Source Cooperative."""
+    try:
+        return jsonify(sync_country_pcodes(iso3))
+    except Exception as e:
+        current_app.logger.exception("manual Source Cooperative P-code sync failed for %s", iso3)
+        status = 409 if "already running" in str(e) else 502
+        raise ApiError(f"P-code sync failed: {e}", status) from e
 
 
 @bp.get("/countries/<iso3>")

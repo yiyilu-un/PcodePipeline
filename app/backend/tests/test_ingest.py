@@ -217,3 +217,61 @@ def test_out_of_order_ingest_relinks(app, tmp_path):
     from cod_app.modules.runs.models import Run
     assert db.session.get(Run, "20261202_100000").previous_run_id == "20261201_100000"
     assert dict(rebuild_lines()) == {"20261201_100000": "lines +3 ~0 -0", "20261202_100000": "lines +0 ~0 -0"}
+
+
+def test_manual_cod_sync(app, tmp_path, monkeypatch):
+    import pandas as pd
+
+    from cod_app.modules.cod import sync as cod_sync
+    from cod_app.modules.cod.models import CodPcode, CodVersion
+
+    ingest_run(make_run(tmp_path, "20261201_100000", split_resolved=True))
+    versions = pd.DataFrame([
+        {"iso3": "AFG", "country_name": "Afghanistan", "version": "v01", "status": "HISTORIC",
+         "admin_levels": "1,2", "admin_level_max": "2", "valid_on": "2018-05-22",
+         "valid_to": "2025-06-01", "feature_counts": "", "issue": ""},
+        {"iso3": "AFG", "country_name": "Afghanistan", "version": "v04", "status": "HISTORIC",
+         "admin_levels": "1,2", "admin_level_max": "2", "valid_on": "2025-06-01",
+         "valid_to": "2026-06-23", "feature_counts": "", "issue": ""},
+        {"iso3": "AFG", "country_name": "Afghanistan", "version": "v05", "status": "LATEST",
+         "admin_levels": "1,2", "admin_level_max": "2", "valid_on": "2026-06-23",
+         "valid_to": "", "feature_counts": "", "issue": ""},
+    ])
+    latest = pd.DataFrame([
+        {"Location": "AFG", "Version": "v05", "Admin Level": "1", "P-Code": "AF01", "Name": "Kabul",
+         "Parent P-Code": ""},
+        {"Location": "AFG", "Version": "v05", "Admin Level": "2", "P-Code": "AF0101", "Name": "A",
+         "Parent P-Code": "AF01"},
+    ])
+    monkeypatch.setattr(cod_sync, "_download_hdx", lambda: (versions, latest))
+
+    result = app.test_client().post("/api/cod/sync")
+    assert result.status_code == 200
+    assert result.get_json()["pcodes_loaded"] == 2
+    assert db.session.query(CodVersion).filter_by(version="v05", status="LATEST").count() == 1
+    assert db.session.query(CodVersion).filter_by(version="v04", status="HISTORIC").count() == 1
+    assert db.session.query(CodPcode).filter_by(version="v05").count() == 2
+
+
+def test_manual_country_pcode_sync(app, tmp_path, monkeypatch):
+    import pandas as pd
+
+    from cod_app.modules.cod import sync as cod_sync
+    from cod_app.modules.cod.models import CodPcode
+
+    ingest_run(make_run(tmp_path, "20261201_100000", split_resolved=True))
+    before = db.session.query(CodPcode).filter_by(iso3="AFG", version="v04", pcode="AF01").one()
+    original_first_seen = before.first_seen_run_id
+    sourcecoop = pd.DataFrame([
+        {"iso3": "AFG", "version": "v04", "level": 1, "pcode": "AF01", "names": "Kabul updated"},
+        {"iso3": "AFG", "version": "v04", "level": 1, "pcode": "AF02", "names": "New unit"},
+    ])
+    monkeypatch.setattr(cod_sync, "_download_sourcecoop_pcodes", lambda _iso3: sourcecoop)
+
+    result = app.test_client().post("/api/cod/countries/AFG/pcodes/sync")
+    assert result.status_code == 200
+    body = result.get_json()
+    assert body["iso3"] == "AFG" and body["pcodes_loaded"] == 2 and body["versions"] == 1
+    rows = db.session.query(CodPcode).filter_by(iso3="AFG", version="v04", level=1).order_by(CodPcode.pcode).all()
+    assert [(r.pcode, r.name) for r in rows] == [("AF01", "Kabul updated"), ("AF02", "New unit")]
+    assert rows[0].first_seen_run_id == original_first_seen

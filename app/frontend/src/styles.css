@@ -94,6 +94,8 @@ button.link { border: none; background: none; color: var(--accent); padding: 4px
 details summary { cursor: pointer; }
 .params { margin-top: 12px; }
 .error { background: #fbe9e7; color: var(--bad); padding: 10px 14px; border-radius: 4px; margin-bottom: 12px; }
+.sync-ok { background: #e3f4e9; color: var(--ok); padding: 10px 14px; border-radius: 4px; margin: 0 0 12px; }
+.change-summary { margin-top: 16px; }
 
 /* P2: compare, COD */
 h3 { font-size: 13.5px; margin: 16px 0 8px; }

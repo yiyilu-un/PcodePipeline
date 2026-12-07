@@ -1,4 +1,4 @@
-import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { api } from '../api/client'
@@ -9,7 +9,8 @@ import { num, runLabel } from '../format'
 const REL = ['unchanged', 'renamed', 'modified', 'relocated', 'split', 'merge', 'complex', 'created', 'removed']
 const f3 = (v) => (v == null ? '' : v.toFixed(3))
 
-function Browser({ kind, iso3, versions }) {
+function Browser({ kind, iso3, versions, latestVersion }) {
+  const queryClient = useQueryClient()
   const [p, setP] = useState({ page: 1, version: '', level: '', relationship: '', q: '' })
   const set = (patch) => setP((x) => ({ ...x, ...patch, page: patch.page ?? 1 }))
   const isChanges = kind === 'changes'
@@ -19,6 +20,13 @@ function Browser({ kind, iso3, versions }) {
       ? api.codChanges({ iso3, old_version: p.version, level: p.level, relationship: p.relationship, q: p.q, page: p.page, page_size: 25 })
       : api.codPcodes({ iso3, version: p.version, level: p.level, q: p.q, page: p.page, page_size: 25 })),
     placeholderData: keepPreviousData,
+  })
+  const pcodeSync = useMutation({
+    mutationFn: () => api.syncCountryPcodes(iso3),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['pcodes', iso3] })
+      queryClient.invalidateQueries({ queryKey: ['cod-country', iso3] })
+    },
   })
   const columns = isChanges
     ? [
@@ -66,8 +74,20 @@ function Browser({ kind, iso3, versions }) {
         <label className="grow">Search
           <input defaultValue={p.q} placeholder="P-code or name" onKeyDown={(e) => e.key === 'Enter' && set({ q: e.target.value })} />
         </label>
+        {!isChanges && (
+          <button onClick={() => pcodeSync.mutate()} disabled={pcodeSync.isPending}>
+            {pcodeSync.isPending ? 'Syncing…' : 'Sync latest'}
+          </button>
+        )}
       </div>
       <ErrorBox error={query.error} />
+      <ErrorBox error={pcodeSync.error} />
+      {pcodeSync.isSuccess && (
+        <p className="sync-ok">Source Cooperative sync completed: {num(pcodeSync.data.pcodes_loaded)} P-codes loaded across {num(pcodeSync.data.versions)} versions.</p>
+      )}
+      {isChanges && (
+        <p className="muted small"><b>Disclaimer:</b> This change table compares each From version to the Latest version ({latestVersion}).</p>
+      )}
       <DataTable columns={columns} rows={query.data?.items || []} total={query.data?.total || 0} page={p.page}
         pageSize={25} loading={query.isFetching} onPage={(n) => set({ page: n })} />
     </>
@@ -82,6 +102,7 @@ export default function CodCountryPage() {
   if (error) return <div className="page"><ErrorBox error={error} /></div>
 
   const levels = [...new Set(data.versions.flatMap((v) => Object.keys(v.pcodes_by_level)))].sort()
+  const latestVersion = data.versions.find((v) => v.status === 'LATEST')?.version || data.versions.at(-1)?.version
   return (
     <div className="page">
       <div className="crumbs"><Link to="/cod">COD versions</Link> / {iso3}</div>
@@ -104,7 +125,9 @@ export default function CodCountryPage() {
                 <td><StatusBadge status={v.status} /></td>
                 <td>{v.valid_on}</td><td>{v.valid_to || '–'}</td>
                 {levels.map((l) => <td key={l} className="num">{num(v.pcodes_by_level[l])}</td>)}
-                <td>{v.first_seen_run_id && <Link to={`/runs/${v.first_seen_run_id}`}>{runLabel(v.first_seen_run_id)}</Link>}</td>
+                <td>{v.first_seen_run_id && (v.first_seen_run_id.endsWith('_sync')
+                  ? <>Manual sync {runLabel(v.first_seen_run_id)}</>
+                  : <Link to={`/runs/${v.first_seen_run_id}`}>{runLabel(v.first_seen_run_id)}</Link>)}</td>
                 <td className="small">{v.issue}</td>
               </tr>
             ))}
@@ -112,8 +135,14 @@ export default function CodCountryPage() {
         </table>
       </section>
 
+      <div className="tabs">
+        <button className={tab === 'changes' ? 'active' : ''} onClick={() => setTab('changes')}>Change table</button>
+        <button className={tab === 'pcodes' ? 'active' : ''} onClick={() => setTab('pcodes')}>P-codes</button>
+      </div>
+      <Browser key={tab} kind={tab} iso3={iso3} versions={data.versions} latestVersion={latestVersion} />
+
       {data.changes.length > 0 && (
-        <section className="card">
+        <section className="card change-summary">
           <h2>Change table summary <span className="muted small">(old version → latest, change-table build #{data.build_id})</span></h2>
           <table className="mini wide">
             <thead>
@@ -130,12 +159,6 @@ export default function CodCountryPage() {
           </table>
         </section>
       )}
-
-      <div className="tabs">
-        <button className={tab === 'changes' ? 'active' : ''} onClick={() => setTab('changes')}>Change table</button>
-        <button className={tab === 'pcodes' ? 'active' : ''} onClick={() => setTab('pcodes')}>P-codes</button>
-      </div>
-      <Browser key={tab} kind={tab} iso3={iso3} versions={data.versions} />
     </div>
   )
 }
