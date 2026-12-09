@@ -1,9 +1,10 @@
 """COD reference data: versions (HDX metadata), P-codes per version, and change-table builds (old -> latest)."""
 from __future__ import annotations
 
-from sqlalchemy import (Column, DateTime, Float, ForeignKey, Index, Integer, Unicode, UnicodeText, UniqueConstraint)
+from sqlalchemy import (Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, Unicode, UnicodeText,
+                        UniqueConstraint)
 
-from ...orm.base import db
+from ...orm.base import TimestampMixin, db
 
 
 class CodVersion(db.Model):
@@ -84,3 +85,33 @@ class CodChange(db.Model):
     a_in_b = Column(Float)
     b_in_a = Column(Float)
     similarity = Column(Float)
+
+
+class CountryCrosswalk(TimestampMixin, db.Model):
+    """OneGMS pooled fund (all 12 columns of the GlobalGenericDataExtract, prefix onegms_) joined to its COD country
+    (country_iso3 / country_name / country_iso2 of the HDX COD metadata, prefix cod_). One row per OneGMS fund.
+    Join: onegms_pf_country_code = cod_country_iso2; cod_* are NULL when COD has no boundary for that code.
+    Replaced on every COD sync (sync_cod_reference) or with `flask cod refresh-country-crosswalk`."""
+    __tablename__ = "pcodeppl_country_crosswalk"
+    __table_args__ = (UniqueConstraint("onegms_pf_id", name="UQ_pcodeppl_country_crosswalk_pf_id"),
+                      Index("IX_pcodeppl_country_crosswalk_pf_country_code", "onegms_pf_country_code"),
+                      Index("IX_pcodeppl_country_crosswalk_cod_iso3", "cod_country_iso3"))
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    # OneGMS (source column in the comment)
+    onegms_pf_id = Column(Integer, nullable=False)               # PFId
+    onegms_pf_name = Column(Unicode(200))                        # PFName
+    onegms_a_agent = Column(Unicode(50))                         # AAgent
+    onegms_ma_agent = Column(Unicode(50))                        # MAAgent
+    onegms_pf_abbrv = Column(Unicode(20))                        # PFAbbrv
+    onegms_pf_lat = Column(Float)                                # PFLat
+    onegms_pf_long = Column(Float)                               # PFLong
+    onegms_pf_country_code = Column(Unicode(10))                 # PFCountryCode (ISO2)
+    onegms_is_public = Column(Boolean)                           # IsPublic
+    onegms_fund_status = Column(Unicode(20))                     # FundStatus
+    onegms_pool_fund_code_abbrv = Column(Unicode(20))            # PoolFundCodeAbbrv
+    onegms_parent_pf_id = Column(Integer)                        # ParentPFId
+    # COD (HDX global_admin_boundaries_metadata_latest.csv)
+    cod_country_iso3 = Column(Unicode(3))
+    cod_country_name = Column(Unicode(200))
+    cod_country_iso2 = Column(Unicode(2))

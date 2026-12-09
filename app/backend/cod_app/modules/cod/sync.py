@@ -143,6 +143,12 @@ def sync_cod_reference() -> dict:
         db.session.flush()
         info.update(load_pcodes(pcodes, global_pcodes, sync_id))
         db.session.commit()
+        try:  # separate transaction: an OneGMS outage must not undo the COD refresh
+            from .country_crosswalk import refresh_country_crosswalk
+            info.update(refresh_country_crosswalk())
+        except Exception as e:
+            db.session.rollback()
+            info["crosswalk_error"] = str(e)
         return {
             **info,
             "pcodes_replaced": replaced,

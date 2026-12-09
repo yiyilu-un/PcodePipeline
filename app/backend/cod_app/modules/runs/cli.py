@@ -60,6 +60,13 @@ def ingest_all_cmd():
             click.echo(f"  {run_id}: {info}")
 
 
+@cod_cli.command("refresh-country-crosswalk")
+def refresh_country_crosswalk_cmd():
+    """Reload pcodeppl_country_crosswalk (OneGMS fund -> COD country) straight from HDX and OneGMS."""
+    from ..cod.country_crosswalk import refresh_country_crosswalk
+    _echo(refresh_country_crosswalk())
+
+
 @cod_cli.command("rebuild-diffs")
 def rebuild_diffs_cmd():
     """Recompute previous_run_id and the stored diff of every run."""
