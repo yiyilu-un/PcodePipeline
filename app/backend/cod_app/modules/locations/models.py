@@ -26,6 +26,10 @@ class Location(db.Model):
     latitude = Column(Unicode(40))
     location_pcode = Column(Unicode(100))
     admin_level = Column(Integer)
+    # OneGMS parent: Location<admin_level-1>PCode / Name of the location's rows, as in OneGMS (the most frequent when
+    # rows disagree). Not part of the identity; set from the newest run that saw the location.
+    parent_pcode = Column(Unicode(100))
+    parent_name = Column(Unicode(400))
     first_seen_run_id = Column(Unicode(32))
     last_seen_run_id = Column(Unicode(32))
 
@@ -44,6 +48,7 @@ class LocationResult(db.Model):
     location_id = Column(Integer, ForeignKey("pcodeppl_onegms_locations_distinct.id", name="FK_pcodeppl_run_location_results_location"),
                          nullable=False)
     pcode_upgraded = Column(Unicode(100))
+    parent_pcode_upgraded = Column(Unicode(100))   # the OneGMS parent's P-code after the same upgrade rules
     source_version = Column(Unicode(50))
     latest_version = Column(Unicode(20))
     old_pcode = Column(Unicode(100))

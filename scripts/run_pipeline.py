@@ -7,6 +7,7 @@ OneGMS -> COD pipeline. Results go straight into the database of the app (app/ba
     python scripts/run_pipeline.py --dry-run       # compute only: nothing is written to the database (implies --write-csv)
     python scripts/run_pipeline.py --write-csv     # also write the staged/ and curated/ CSV files, to look at them
     python scripts/run_pipeline.py --no-download-pcodes   # never download P-codes from source.coop
+    python scripts/run_pipeline.py --cod-from-run 20261207_100939   # COD version files from that run, not from HDX
     python scripts/run_pipeline.py --only-compare-with-latest 0   # change table (step 3c): every older -> newer pair
                                                                   # (default 1: every version -> latest only)
     python scripts/run_pipeline.py --reuse-change-table   # skip building: use the newest output/cod_change_<ts>/
@@ -118,7 +119,8 @@ class Run:
             "python": platform.python_version(),
             "sources": {
                 "onegms": f"{vt.API_URL} SPCode=LOCATIONS_OneGMS_v2 fund={args.fund or 'ALL'}",
-                "cod_latest": hdx.LATEST_URL, "cod_historic": hdx.HISTORIC_URL,
+                "cod_latest": f"copy of run {args.cod_from_run}" if args.cod_from_run else hdx.LATEST_URL,
+                "cod_historic": f"copy of run {args.cod_from_run}" if args.cod_from_run else hdx.HISTORIC_URL,
                 "change_table": file_info(mp.CHANGE_MASTER),
                 "pcode_cache": str(vt.PCODE_CACHE),
             },
@@ -200,6 +202,8 @@ def main():
     ap.add_argument("--change-all-countries", action="store_true",
                     help="change table build: every COD country on source.coop (default: only countries in OneGMS)")
     ap.add_argument("--change-workers", type=int, default=4, help="change table build: countries in parallel")
+    ap.add_argument("--cod-from-run", default=None, metavar="RUN_ID",
+                    help="step 2: do not download the two HDX COD files; copy them from output/runs/<RUN_ID>/raw/")
     ap.add_argument("--no-download-pcodes", action="store_true",
                     help="never download P-codes from source.coop (a version/level the change table lacks stays missing)")
     ap.add_argument("--dry-run", action="store_true",
@@ -209,6 +213,10 @@ def main():
     args = ap.parse_args()
     vt.PCODE_CACHE_ONLY = args.no_download_pcodes
 
+    if args.cod_from_run:
+        for name in (hdx.LATEST_FILE, hdx.HISTORIC_FILE):
+            if not (RUNS_DIR / args.cod_from_run / "raw" / name).is_file():
+                ap.error(f"--cod-from-run: {RUNS_DIR / args.cod_from_run / 'raw' / name} not found")
     recorder = None if args.dry_run else connect_db()
     run = Run(args, recorder)
     print(f"Run {run.id}: folder {run.dir}" + (" (dry run: nothing is written to the database)" if args.dry_run else ""))
@@ -221,7 +229,8 @@ def main():
         return {"rows": len(s["og_raw"]), "download": str(out)}
 
     def extract_cod_versions():
-        s["versions"] = hdx.build(raw_dir=run.dir / "raw")
+        from_dir = RUNS_DIR / args.cod_from_run / "raw" if args.cod_from_run else None
+        s["versions"] = hdx.build(raw_dir=run.dir / "raw", from_dir=from_dir)
         hdx.report(s["versions"])
         return {"rows": len(s["versions"]), "countries": int(s["versions"]["iso3"].nunique()),
                 "rows_with_issue": int((s["versions"]["issue"] != "").sum()),

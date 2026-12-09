@@ -170,38 +170,90 @@ def add_level_columns(og: pd.DataFrame) -> pd.DataFrame:
     out = og.copy()
     out.insert(0, "OneGMS_PCode", code)
     out.insert(0, "OneGMS_AdminLevel", level)
-    out.insert(2, "OneGMS_PCode_Upgraded", upgrade_pcodes(out["PooledFundName"], level, code))
+    out.insert(2, "OneGMS_PCode_Upgraded",
+               upgrade_pcodes(out["PooledFundName"], level, code, ancestor_chain(og, level)))
     out.insert(3, "OneGMS_locationName", name)
     return out
 
 
-def upgrade_pcodes(fund: pd.Series, level: pd.Series, code: pd.Series) -> pd.Series:
-    """OneGMS_PCode_Upgraded: P-codes that are only digits (e.g. 3008) get the letter prefix that the other P-codes of
-    the SAME PooledFundName use (AF0905 -> prefix AF, so 3008 -> AF3008). Every other P-code is copied unchanged.
-    The prefix is taken from the prefixed codes at the same admin level of the fund; if the fund has none at that
-    level, from the fund overall. It is only added when that scope has exactly ONE prefix (Somalia admin3 has
-    NA/NB/NC/SA: ambiguous, left unchanged). The digits are not changed (no padding, length is not checked)."""
+# Funds whose OneGMS P-codes never carry a country prefix, so it cannot be learnt from their other codes.
+FIXED_PREFIX = {"Colombia (RhPF)": "CO", "Haiti (RhPF)": "HT"}
+# Funds whose P-codes carry a marker that COD does not have: DRC health zones CD5409ZS01 -> CD540901.
+DROP_MARKER = {"DRC": "ZS"}
+_NUMERIC = re.compile(r"^\d+(-\d+)?$")  # 523, 731-09
+
+
+def ancestor_chain(og: pd.DataFrame, level: pd.Series) -> pd.Series:
+    """Per row: the raw P-codes of Location1 .. Location<level-1> (the parents of the row's own level), as a tuple."""
+    cols = [og[f"Location{i}PCode"].fillna("").astype(str).str.strip() for i in range(1, MAX_LEVEL + 1)]
+    lv = pd.to_numeric(level, errors="coerce").fillna(0).astype(int)
+    return pd.Series([tuple(c.iat[k] for c in cols[:max(n - 1, 0)]) for k, n in enumerate(lv)], index=og.index,
+                     dtype=object)
+
+
+def upgrade_pcodes(fund: pd.Series, level: pd.Series, code: pd.Series, chain: pd.Series | None = None) -> pd.Series:
+    """OneGMS_PCode_Upgraded. A code that is only digits (or digits-digits, Haiti 731-09) is rebuilt like the COD
+    P-codes, where a child code is its parent's code + its own digits (Haiti: HT01 -> HT0111 -> HT0111-01):
+      admin1   country prefix + the digits padded to 2 (Haiti 9 -> HT09, 10 -> HT10; Afghanistan 30 -> AF30).
+      admin2+  the raw code starts with its parent's raw code: upgraded parent + the rest
+               (Haiti 111 under 1 -> HT01 + 11 = HT0111; Colombia 5031 under 5 -> CO05 + 031 = CO05031;
+               Haiti 731-09 under 731 -> HT0731-09; Yemen 1505210011 under YE1505 -> YE1505210011). The parent
+               is upgraded the same way, from its own parents.
+               When it does NOT start with its parent's code the numbering is a different one (CAR Bossangoa 173
+               under Ouham 32 is CF321 in COD), so the code is left unchanged. Without a known parent: prefix + code.
+    The country prefix is FIXED_PREFIX[fund], else the one prefix the fund's prefixed codes use at that level (else in
+    the whole fund); none or several (Somalia admin3 NA/NB/NC/SA) -> unchanged. Codes with letters are copied, after
+    DROP_MARKER (DRC CD5409ZS01 -> CD540901).
+    chain: per row the raw codes of the parents (ancestor_chain); None = parents unknown.
+    A code that gets different results from different parents gets its most frequent one."""
     pre = code.str.extract(r"^([A-Za-z]+)", expand=False)
     by_level: dict[tuple, set] = {}
     by_fund: dict[str, set] = {}
     for f, l, p in zip(fund, level, pre):
         if isinstance(p, str):
-            by_level.setdefault((f, l), set()).add(p)
+            by_level.setdefault((f, str(l)), set()).add(p)
             by_fund.setdefault(f, set()).add(p)
 
-    def upgrade(f: str, l: str, c: str) -> str:
-        if not c.isdigit():
-            return c
+    def prefix_of(f: str, l: str) -> str | None:
+        if f in FIXED_PREFIX:
+            return FIXED_PREFIX[f]
         ps = by_level.get((f, l)) or by_fund.get(f) or set()
-        return next(iter(ps)) + c if len(ps) == 1 else c
+        return next(iter(ps)) if len(ps) == 1 else None
 
+    def one(f: str, l: int, c: str, parents: tuple | None) -> str:
+        marker = DROP_MARKER.get(f)
+        if marker:
+            c = re.sub(marker, "", c, flags=re.IGNORECASE)
+        if not _NUMERIC.match(c):
+            return c
+        p = prefix_of(f, str(l))
+        if p is None:
+            return c
+        if l <= 1:
+            head, sep, tail = c.partition("-")
+            return p + head.zfill(2) + sep + tail
+        parent = parents[-1] if parents else ""
+        if not parent:
+            return p + c  # parent unknown: prefix only
+        digits = re.sub(r"^[A-Za-z]+", "", parent)  # a parent may already carry its prefix (Yemen YE1505)
+        if not (_NUMERIC.match(digits) and c.startswith(digits) and len(c) > len(digits)):
+            return c  # not numbered under its parent: leave it for name matching / review
+        return one(f, l - 1, parent, parents[:-1]) + c[len(digits):]
+
+    levels = pd.to_numeric(level, errors="coerce").fillna(0).astype(int)
+    chains = chain if chain is not None else pd.Series([None] * len(code), index=code.index, dtype=object)
     cache: dict[tuple, str] = {}
     out = []
-    for key in zip(fund, level, code):
+    for key in zip(fund, levels, code, chains):
         if key not in cache:
-            cache[key] = upgrade(*key)
+            cache[key] = one(*key)
         out.append(cache[key])
-    return pd.Series(out, index=code.index, dtype=object)
+    res = pd.Series(out, index=code.index, dtype=object)
+    # one result per (fund, level, code): the most frequent
+    k = pd.DataFrame({"f": fund.values, "l": levels.values, "c": code.values, "r": res.values}, index=code.index)
+    best = (k.groupby(["f", "l", "c", "r"], sort=False).size().reset_index(name="n")
+            .sort_values(["n", "r"], ascending=[False, True]).drop_duplicates(["f", "l", "c"]))
+    return k.merge(best, on=["f", "l", "c"], how="left", suffixes=("", "_best")).set_axis(code.index)["r_best"]
 
 
 def load_onegms(path: Path) -> pd.DataFrame:

@@ -32,4 +32,6 @@ class Config:
         runs = os.environ.get("RUNS_DIR", "")
         self.RUNS_DIR = str((BACKEND_DIR / runs).resolve()) if runs else str(PROJECT_DIR / "output" / "runs")
         self.DEV_USER_EMAIL = os.environ.get("DEV_USER_EMAIL", "dev@localhost")
+        self.BDT2_BENEFICIARY_URL = os.environ.get(
+            "BDT2_BENEFICIARY_URL", "https://pfbi-eastus2-api-site.azurewebsites.net/bdt2/api/public/v1/beneficiary/")
         self.FRONTEND_DIR = os.environ.get("FRONTEND_DIR", str(BACKEND_DIR.parent / "frontend" / "dist"))

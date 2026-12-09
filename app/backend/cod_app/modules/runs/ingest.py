@@ -34,6 +34,7 @@ HASHED = ["OneGMS_PCode_Upgraded", "COD_SourceVersion", "COD_LatestVersion", "CO
 # COD_ManualReview text (map_onegms_pcodes_to_latest.map_distinct, resolve_splits.resolve) -> reason code.
 # Order matters: first match per "; "-separated part wins.
 REASONS: list[tuple[str, re.Pattern]] = [
+    ("NAME_MATCH", re.compile(r"^matched by name: ")),   # before NOT_IN_LATEST / NO_CHANGE_ROW: its text has both
     ("NO_COD", re.compile(r"^no COD for ")),
     ("NO_PCODE", re.compile(r"^no P-code in the row")),
     ("NO_SOURCE_VERSION", re.compile(r"^no final_cod_version")),
@@ -208,7 +209,7 @@ def _chunks(rows: list, n: int = 2000):
 
 # the distinct table must have these (older run folders without mapping columns are not loadable)
 REQUIRED = KEY + ["PooledFundName", "ISO3", "OneGMS_PCode_Upgraded", "COD_ManualReview"]
-OPTIONAL = ["COD_SourceVersion", "COD_LatestVersion", "COD_OldPCode", *MULTI, "old_name",
+OPTIONAL = ["ParentPCode", "ParentName", "OneGMS_ParentPCode_Upgraded", "COD_SourceVersion", "COD_LatestVersion", "COD_OldPCode", *MULTI, "old_name",
             "COD_SplitPCode", "COD_SplitName", "COD_SplitMethod"]
 
 
@@ -266,6 +267,24 @@ def apply_manifest(run: Run, manifest: dict, run_dir: Path | None) -> None:
                                details_json=json.dumps(details, ensure_ascii=False, default=str)))
 
 
+def _refresh_parents(seen: pd.DataFrame, run_id: str) -> None:
+    """Locations seen again: take this run's OneGMS parent when it differs, unless a newer run already saw the
+    location (loading an old run folder must not overwrite a newer parent). Run folders without the parent columns
+    leave the stored parent unchanged."""
+    if seen.empty or not ((seen["ParentPCode"] != "") | (seen["ParentName"] != "")).any():
+        return
+    stored = {i: (p, n, last) for i, p, n, last in db.session.execute(
+        select(Location.id, Location.parent_pcode, Location.parent_name, Location.last_seen_run_id))}
+    rows = []
+    for loc_id, pc, pn in zip(seen["location_id"], seen["ParentPCode"], seen["ParentName"]):
+        old_pc, old_pn, last = stored[int(loc_id)]
+        new_pc, new_pn = pc or None, pn or None
+        if (last is None or last <= run_id) and (old_pc, old_pn) != (new_pc, new_pn):
+            rows.append({"id": int(loc_id), "parent_pcode": new_pc, "parent_name": new_pn})
+    for chunk in _chunks(rows):
+        db.session.execute(update(Location), chunk)
+
+
 def load_results(run: Run, f: RunFrames, kept_masters: dict | None = None) -> dict:
     """Write what one run produced: location identities, results + candidates, template versions, COD reference,
     SCD2 master tables (OneGMS lines, HPC), the diff against the previous run. Does not commit."""
@@ -312,6 +331,7 @@ def load_results(run: Run, f: RunFrames, kept_masters: dict | None = None) -> di
         "iso3": r["ISO3"][:3] or None, "location_mapped_code": r["LocationMappedCode"],
         "location_name": r["LocationName"], "longitude": r["LocationLongitude"], "latitude": r["LocationLatitude"],
         "location_pcode": r["LocationPCode"], "admin_level": _int(r["adminLevel"]),
+        "parent_pcode": r["ParentPCode"] or None, "parent_name": r["ParentName"] or None,
         "first_seen_run_id": run_id, "last_seen_run_id": run_id,
     } for r in new.to_dict("records")]
     for chunk in _chunks(new_rows):
@@ -319,6 +339,7 @@ def load_results(run: Run, f: RunFrames, kept_masters: dict | None = None) -> di
     if new_rows:
         known = dict(session.execute(select(Location.key_hash, Location.id)).all())
     dist["location_id"] = dist["key_hash"].map(known)
+    _refresh_parents(dist[~dist["key_hash"].isin(new["key_hash"])], run_id)
     seen_ids = [int(x) for x in dist.loc[~dist["key_hash"].isin(new["key_hash"]), "location_id"]]
     for chunk in _chunks(seen_ids, 1000):
         session.execute(update(Location).where(Location.id.in_(chunk),
@@ -338,6 +359,7 @@ def load_results(run: Run, f: RunFrames, kept_masters: dict | None = None) -> di
         result_rows.append({
             "run_id": run_id, "location_id": loc_id,
             "pcode_upgraded": r["OneGMS_PCode_Upgraded"] or None,
+            "parent_pcode_upgraded": r["OneGMS_ParentPCode_Upgraded"] or None,
             "source_version": r["COD_SourceVersion"] or None, "latest_version": r["COD_LatestVersion"] or None,
             "old_pcode": r["COD_OldPCode"] or None, "old_name": first_or_join(r["old_name"]) or None,
             "relationship_class": first_or_join(r["relationship_class"]) or None,

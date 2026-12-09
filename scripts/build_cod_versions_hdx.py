@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import gzip
 import io
+import shutil
+import re
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -40,6 +42,10 @@ LATEST_URL = ("https://data.humdata.org/dataset/cb963915-d7d1-4ffa-90dc-31277e24
               "71a63c2f-ba2f-4fef-8bf9-e4259dc41610/download/global_pcodes.csv")
 HISTORIC_URL = ("https://data.humdata.org/dataset/4aed4b8a-0b8c-4cd3-a1fb-8aee05667a96/resource/"
                 "56f58a48-5efd-49b0-83db-175a758c1cf8/download/global_admin_boundaries_metadata_historic.csv")
+
+LATEST_FILE = "global_pcodes.csv.gz"
+HISTORIC_FILE = "global_admin_boundaries_metadata_historic.csv"
+LATEST_COLUMNS = ["Location", "Admin Level", "P-Code", "Name", "Valid from date", "Version"]
 
 COLUMNS = ["iso3", "country_name", "version", "status", "admin_levels", "admin_level_max",
            "valid_on", "valid_to_source", "valid_to", "valid_to_filled", "feature_counts", "issue"]
@@ -142,14 +148,37 @@ def fill_valid_to(rows: list[dict]) -> pd.DataFrame:
     return res[COLUMNS]
 
 
-def build(raw_dir: Path | None = None) -> pd.DataFrame:
+def check_latest(p: pd.DataFrame) -> None:
+    """Stop with a clear message when HDX global_pcodes.csv is not in the format the pipeline reads (HDX changed it in
+    December 2026: dotted P-codes AFG.001, the old ones in 'Legacy P-Code', Version '1')."""
+    missing = [c for c in LATEST_COLUMNS if c not in p.columns]
+    bad = [] if missing else sorted(set(p["Version"]) - {v for v in set(p["Version"]) if re.fullmatch(r"v\d+", v)})
+    if missing or bad:
+        what = f"missing columns {missing}" if missing else f"version names {bad[:5]} are not v01, v02, ..."
+        raise SystemExit(f"HDX global_pcodes.csv has an unsupported format: {what}. "
+                         "Rerun with --cod-from-run <run_id> to use the COD files of an earlier run.")
+
+
+def build(raw_dir: Path | None = None, from_dir: Path | None = None) -> pd.DataFrame:
     """Download both HDX files and build the version table. With raw_dir, the downloads are kept there
-    (global_pcodes.csv.gz, global_admin_boundaries_metadata_historic.csv)."""
-    print("Downloading global_pcodes.csv (latest versions) ...")
-    p = download_csv(LATEST_URL, raw_dir / "global_pcodes.csv.gz" if raw_dir else None)
+    (global_pcodes.csv.gz, global_admin_boundaries_metadata_historic.csv).
+    from_dir: do not download; copy the two files from this folder (an earlier run's raw/) into raw_dir."""
+    def get(url: str, name: str) -> pd.DataFrame:
+        save_to = raw_dir / name if raw_dir else None
+        if from_dir is None:
+            print(f"Downloading {name} ...")
+            return download_csv(url, save_to)
+        src = from_dir / name
+        print(f"Reading {src} ...")
+        if save_to is not None:
+            save_to.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, save_to)
+        return pd.read_csv(src, dtype=str, keep_default_na=False, encoding="utf-8-sig")
+
+    p = get(LATEST_URL, LATEST_FILE)
+    check_latest(p)
     print(f"  {len(p)} P-code rows, {p['Location'].nunique()} countries")
-    print("Downloading global_admin_boundaries_metadata_historic.csv (historic versions) ...")
-    h = download_csv(HISTORIC_URL, raw_dir / "global_admin_boundaries_metadata_historic.csv" if raw_dir else None)
+    h = get(HISTORIC_URL, HISTORIC_FILE)
     print(f"  {len(h)} rows, {h['country_iso3'].nunique()} countries")
     return fill_valid_to(latest_rows(p) + historic_rows(h))
 

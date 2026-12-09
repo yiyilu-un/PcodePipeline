@@ -31,19 +31,21 @@ export const REASON_LABELS = {
   SPLIT_UNRESOLVED: 'Split (unresolved)',
   COMPLEX: 'Complex change',
   NAME_DIFF: 'Name differs',
+  NAME_MATCH: 'Matched by name',
   OTHER: 'Other',
 }
 export const reasonLabel = (c) => REASON_LABELS[c] || c
 
 export const FIELD_LABELS = {
-  pcode_upgraded: 'OneGMS P-code',
-  source_version: 'Source version',
-  latest_version: 'Latest version',
+  pcode_upgraded: 'OneGMS upgraded P-code',
+  parent_pcode_upgraded: 'OneGMS upgraded parent P-code',
+  source_version: 'COD source version',
+  latest_version: 'COD latest version',
   old_pcode: 'P-code in source COD',
-  relationship_class: 'Change class',
-  suggested_pcode: 'Suggested P-code',
-  split_pcode: 'Split placed in',
-  n_candidates: 'Candidates',
+  relationship_class: 'COD change class',
+  suggested_pcode: 'Final suggested OneGMS P-code',
+  split_pcode: 'COD split placed in',
+  n_candidates: 'COD candidates',
   needs_review: 'Needs review',
   review_reasons: 'Review reasons',
   line_count: 'Lines',

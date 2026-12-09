@@ -1,0 +1,157 @@
+"""Match BDT2 beneficiary rows to HPC HNRP IC severity, by exact P-code only.
+
+    1. (PFId, Pcode) -> OneGMS location(s) of the run (pooled fund, OneGMS P-code)
+    2. their Final suggested OneGMS P-code, when the COD change is one of the chosen classes
+    3. the current HPC row of that P-code with cluster HNRP -> IC severity
+A row without an IC severity says at which step it stopped and what HPC holds for the P-code.
+"""
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections import defaultdict
+
+from sqlalchemy import select
+
+from ...extensions import db
+from ..hpc.matching import class_of
+from ..hpc.models import HpcSeverity
+from ..locations.models import Location, LocationResult
+
+CLUSTER = "HNRP"
+# match_result code -> label
+RESULTS = {
+    "matched": "Matched",
+    "no_country_data": "HPC has no HNRP data for this country",
+    "different_codes": "HPC uses different area codes",
+    "no_suggested": "No Final suggested OneGMS P-code",
+    "not_in_hpc": "P-code not in HPC",
+    "not_in_master": "P-code not in OneGMS location master",
+}
+# ISO3 -> HPC admin0 P-code where HPC does not use the ISO3 itself
+HPC_ADMIN0 = {"AFG": "AF", "BFA": "BF", "BGD": "BD", "CMR": "CM", "CAF": "CF", "COL": "CO", "COD": "CD", "ETH": "ET",
+              "GTM": "GT", "HND": "HN", "HTI": "HT", "KEN": "KE", "MLI": "ML", "MOZ": "MZ", "NGA": "NG", "SDN": "SD",
+              "SLV": "SV", "SOM": "SO", "SSD": "SS", "SYR": "SY", "UGA": "UG", "UKR": "UA", "VEN": "VE", "YEM": "YE"}
+
+ADDED_COLUMNS = {
+    "suggested_pcode": "Final suggested OneGMS P-code", "suggested_name": "Final suggested OneGMS name",
+    "ic_severity": "HPC HNRP IC severity", "hpc_location": "HPC location", "plan_year": "HPC plan year",
+    "match_label": "Match result", "reason": "Reason", "name_check": "Name check",
+}
+
+
+def norm(s) -> str:
+    return re.sub(r"[^a-z0-9]+", "", unicodedata.normalize("NFKD", str(s or "")).encode("ascii", "ignore")
+                  .decode().lower())
+
+
+class Reference:
+    """What the database holds for one run: OneGMS results by (fund, OneGMS P-code) and the current HPC rows."""
+
+    def __init__(self, run_id: str, classes: list[str]):
+        self.classes = set(classes)
+        L, R, H = Location, LocationResult, HpcSeverity
+        self.results = defaultdict(list)
+        self.iso_of_fund: dict[str, str] = {}
+        for r in db.session.execute(select(L.pooled_fund_id, L.iso3, L.location_pcode, R.pcode_upgraded,
+                                           R.suggested_pcode, R.suggested_name, R.relationship_class, R.review_text)
+                                    .join(R, R.location_id == L.id).where(R.run_id == run_id)):
+            self.results[(str(r.pooled_fund_id), r.location_pcode)].append(r)
+            if r.iso3:
+                self.iso_of_fund[str(r.pooled_fund_id)] = r.iso3
+        current = H.valid_to_run_id.is_(None)
+        self.hnrp = {}          # pcode -> newest plan year's row
+        self.by_country = defaultdict(list)
+        for h in db.session.execute(select(H.pcode, H.admin0_pcode, H.disaggregation_location, H.ic_severity,
+                                           H.plan_year).where(current, H.cluster == CLUSTER).order_by(H.plan_year)):
+            self.hnrp[h.pcode] = h
+        for h in self.hnrp.values():
+            self.by_country[h.admin0_pcode].append(h)
+        self.clusters = defaultdict(set)
+        for pcode, cluster in db.session.execute(select(H.pcode, H.cluster).where(current).distinct()):
+            self.clusters[pcode].add(cluster)
+
+    def hpc_says(self, code: str) -> str:
+        """What HPC holds for exactly this P-code."""
+        h = self.hnrp.get(code)
+        if h:
+            ic = h.ic_severity if h.ic_severity is not None else "empty"
+            return f"HPC has {code} '{h.disaggregation_location}' (HNRP IC severity {ic})"
+        if code in self.clusters:
+            others = ", ".join(sorted(c for c in self.clusters[code] if c)[:4])
+            return f"HPC has {code} only for clusters {others} (no HNRP row)"
+        return f"HPC has no row with {code} in any cluster"
+
+    def admin0(self, iso3: str) -> str | None:
+        return next((a for a in (HPC_ADMIN0.get(iso3), iso3) if a in self.by_country), None)
+
+    def match(self, fund_id: str, pcode: str, name: str, parent: str) -> dict:
+        iso3 = self.iso_of_fund.get(fund_id, "")
+        a0 = self.admin0(iso3)
+        no_country = f"HPC has no HNRP data for {iso3 or 'this country'}"
+        found = self.results.get((fund_id, pcode), [])
+        good = [r for r in found if class_of(r.relationship_class) in self.classes and r.suggested_pcode]
+        codes = sorted({r.suggested_pcode for r in good})
+        names = sorted({r.suggested_name for r in good if r.suggested_name})
+        rows = [self.hnrp[c] for c in codes if c in self.hnrp]
+        out = {"iso3": iso3, "suggested_pcode": "|".join(codes), "suggested_name": "|".join(names),
+               "ic_severity": "|".join(str(h.ic_severity) for h in rows if h.ic_severity is not None),
+               "hpc_location": "|".join(h.disaggregation_location or "" for h in rows),
+               "plan_year": "|".join(sorted({str(h.plan_year) for h in rows})), "name_check": ""}
+
+        def done(result: str, reason: str) -> dict:
+            return {**out, "match_result": result, "match_label": RESULTS[result], "reason": reason}
+
+        if out["ic_severity"]:
+            return self._check_name(done("matched", f"Exact P-code match: {out['suggested_pcode']}"), name)
+        if not found:
+            return done("not_in_master", f"{self.hpc_says(pcode)}" if a0 else no_country)
+        if not good:
+            why = "; ".join(sorted({r.review_text for r in found if r.review_text}))[:300] or (
+                "COD change not selected: " + ", ".join(sorted({class_of(r.relationship_class) or "none"
+                                                               for r in found})))
+            tried = [pcode] + sorted({r.pcode_upgraded for r in found if r.pcode_upgraded} - {pcode})
+            hpc = "; ".join(self.hpc_says(c) for c in tried) if a0 else no_country
+            return done("no_suggested", f"Pipeline: {why}. {hpc}")
+        if not a0:
+            return done("no_country_data", no_country)
+        country = self.by_country[a0]
+        said = "; ".join(self.hpc_says(c) for c in codes)
+        if all("_" in (h.pcode or "") for h in country):
+            sample = ", ".join(sorted(h.pcode for h in country)[:2])
+            return done("different_codes", f"HPC {iso3} rows use their own area codes (e.g. {sample}), "
+                                           f"not admin P-codes. {said}")
+        areas = sorted({(h.disaggregation_location or "").split(">")[0] for h in country})
+        if parent and norm(parent) not in {norm(a) for a in areas}:
+            covers = f"HPC {iso3} HNRP covers {len(areas)} admin1 areas ({', '.join(areas[:8])}), not '{parent}'"
+        else:
+            covers = f"HPC {iso3} HNRP covers '{parent}' but not this unit"
+        return done("not_in_hpc", f"{said}. {covers}")
+
+    def _check_name(self, out: dict, name: str) -> dict:
+        """A matched row whose name differs: say so, and name an HPC unit of that country that has exactly the BDT2
+        name under another P-code (the BDT2 P-code is then probably wrong)."""
+        if not out["suggested_name"] or norm(out["suggested_name"]) == norm(name):
+            return out
+        out["name_check"] = "Name differs"
+        first = self.hnrp.get(out["suggested_pcode"].split("|")[0])
+        for h in self.by_country.get(first.admin0_pcode if first else None, []):
+            if h.pcode != first.pcode and norm((h.disaggregation_location or "").split(">")[-1]) == norm(name):
+                out["name_check"] = "Check P-code"
+                out["reason"] += (f". {first.pcode} is '{out['suggested_name']}', but BDT2 says '{name}', which HPC "
+                                  f"has as {h.pcode} (HNRP IC severity {h.ic_severity})")
+                break
+        return out
+
+
+def match_rows(rows: list[dict], run_id: str, classes: list[str]) -> list[dict]:
+    """Each BDT2 row + the match columns (a repeated fund + P-code is matched once)."""
+    ref = Reference(run_id, classes)
+    cache: dict[tuple, dict] = {}
+    out = []
+    for row in rows:
+        key = ((row.get("PFId") or "").strip(), (row.get("Pcode") or "").strip())
+        if key not in cache:
+            cache[key] = ref.match(*key, row.get("AdminName") or "", (row.get("LocPath") or "").split("||")[0])
+        out.append({**row, **cache[key]})
+    return out

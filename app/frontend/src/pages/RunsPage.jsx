@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { Link, useNavigate } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
 import DataTable from '../components/DataTable'
 import { ErrorBox, StatusBadge } from '../components/ui'
@@ -32,10 +32,10 @@ export default function RunsPage() {
     {
       key: 'diff', label: 'Locations vs previous',
       render: (r) => r.previous_run_id == null ? <span className="muted">–</span> : (
-        <Link to={`/compare?b=${r.id}`} onClick={(e) => e.stopPropagation()} className="diffcell">
+        <span className="diffcell">
           <span className="up">~{num(r.diff_changed)}</span> <span className="ok">+{num(r.diff_added)}</span> <span className="bad">−{num(r.diff_removed)}</span>
           {r.diff_review_resolved > 0 && <span className="muted"> · {num(r.diff_review_resolved)} resolved</span>}
-        </Link>
+        </span>
       ),
     },
     {

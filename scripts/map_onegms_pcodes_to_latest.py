@@ -7,7 +7,9 @@ Flow (run_pipeline.py step 6, and this script's CLI)
        (location_master_year_cod_versions). The change table (old_version = COD_SourceVersion -> latest, same
        adm_level) is searched for old_code = OneGMS_PCode_Upgraded, then old_code = LocationPCode; the code found is
        COD_OldPCode and old_name, new_code, new_name, relationship_class, match_method, a_in_b, b_in_a, similarity are
-       copied from the change table ("|"-joined for several rows). Not found -> these stay empty.
+       copied from the change table ("|"-joined for several rows). Neither code found -> the location name is looked
+       up in the source version (same level, exact name) and its P-code is used; COD_ManualReview says
+       "matched by name: ...". Not found -> these stay empty.
     b. lookup_to_rows: every row of onegms_locations_levels.csv gets the COD_* columns of its distinct location
        (key: PooledFundId, LocationMappedCode, OneGMS_locationName, coordinates of the finest level, OneGMS_PCode,
        OneGMS_AdminLevel) -> onegms_cod_mapped.csv. The original columns are kept unchanged.
@@ -137,6 +139,23 @@ class Cod:
         for r in pcodes.itertuples(index=False):
             self.idx[(r.version, int(r.level), r.pcode)] = [n for n in r.names.split("|") if n]
         self.levels_latest = {int(l) for v, l in zip(pcodes["version"], pcodes["level"]) if v == latest_version}
+        self.by_name: dict[tuple[str, int, str], list[str]] = {}
+        for (ver, lvl, pcode), names in self.idx.items():
+            for n in {norm(x) for x in names} - {""}:
+                self.by_name.setdefault((ver, lvl, n), []).append(pcode)
+
+    def find_by_name(self, ver: str, lvl: int, name: str, parent: str = "") -> tuple[str, str]:
+        """(pcode, "") for the one P-code of version ver, level lvl whose name equals name (case, accents and
+        punctuation ignored; no fuzzy matching). Several such P-codes: the one under parent (its code starts with the
+        parent's upgraded P-code), else ("", why). None: ("", why)."""
+        found = sorted(set(self.by_name.get((ver, lvl, norm(name)), [])))
+        if len(found) > 1 and parent:
+            found = [c for c in found if c.startswith(parent)] or found
+        if len(found) == 1:
+            return found[0], ""
+        if not found:
+            return "", f"no admin{lvl} named '{name}' in COD {ver}"
+        return "", f"'{name}' is the name of several admin{lvl} units in COD {ver}: {', '.join(found[:5])}"
 
     def match(self, ver: str, lvl: int, pcode: str, name: str) -> str | None:
         """'name' (same or similar name), 'code_only' (name differs) or None (code not in version)."""
@@ -326,6 +345,11 @@ def _fmt(field: str, x) -> str:
     return f"{x:.3f}" if field in NUMERIC_FIELDS else str(x)
 
 
+def name_note(missing: str, name: str, ver: str, code: str) -> str:
+    """Review text of a location found by its name (ingest.REASONS: NAME_MATCH)."""
+    return f"matched by name: {missing}, '{name}' is {code} in COD {ver}"
+
+
 def lookup_change(changes: dict, level: int, src: str, codes: list[str]) -> tuple[str, pd.DataFrame | None]:
     """The first code of `codes` that is an old_code of the change table src -> latest at this level, and its rows
     (sorted by a_in_b, largest first). ("", None) when none of the codes is there."""
@@ -346,10 +370,15 @@ def map_distinct(dist: pd.DataFrame, vtab: pd.DataFrame, versions: pd.DataFrame,
         old_code = OneGMS_PCode_Upgraded, and if that has no row, old_code = LocationPCode.
     The code found is COD_OldPCode; old_name, new_code, new_name, relationship_class, match_method, a_in_b, b_in_a,
     similarity are copied from its rows ("|"-joined when there are several, largest a_in_b first).
+    Neither code found -> the location NAME is looked up in COD_SourceVersion at the same level (exact name, case /
+    accents / punctuation ignored, no fuzzy matching; several units with the name: the one under the OneGMS parent).
+    The one P-code found is looked up in the change table as above and COD_ManualReview starts with "matched by
+    name: ..." (e.g. Sudan SU1701 Adila, v02: SU1701 not in v02, Adila is SD05139 in v02 -> latest SD05139).
     Nothing found -> COD_OldPCode and these fields stay empty; COD_ManualReview says why.
     Source version = latest, or the run log says source and latest are identical (no change rows exist):
     identity mapping (new_code = the code, relationship_class same_as_latest, a_in_b = b_in_a = 1,
-    match_method identical_version, similarity = 1), if the code exists in the latest COD."""
+    match_method identical_version, similarity = 1), if the code exists in the latest COD, else if the name does
+    (same name rule, "matched by name: ...")."""
     orig_cols = list(dist.columns)
     d = dist[dist["ISO3"] == iso3].copy()
     if d.empty:
@@ -386,6 +415,7 @@ def map_distinct(dist: pd.DataFrame, vtab: pd.DataFrame, versions: pd.DataFrame,
             results[idx] = {**out, "COD_ManualReview": f"final_cod_version differs between allocation years: {src}"}
             continue
         l = int(lvl)
+        parent = str(r.get("OneGMS_ParentPCode_Upgraded", "") or "").strip()
         if l not in cod.levels_latest:
             results[idx] = {**out, "COD_ManualReview": f"admin{l} does not exist in latest COD {cod.latest}"}
             continue
@@ -393,14 +423,18 @@ def map_distinct(dist: pd.DataFrame, vtab: pd.DataFrame, versions: pd.DataFrame,
         if src == cod.latest or (l, src) in identical or (0, src) in identical:
             # no change rows exist: source and latest are the same data
             code = next((c for c in codes if (cod.latest, l, c) in cod.idx), "")
+            review = ""
             if not code:
-                results[idx] = {**out, "COD_ManualReview":
-                                f"{'/'.join(codes)} not in latest COD {cod.latest} admin{l} (source {src} = latest)"}
-                continue
+                missing = f"{'/'.join(codes)} not in latest COD {cod.latest} admin{l} (source {src} = latest)"
+                code, why = cod.find_by_name(cod.latest, l, r["LocationName"], parent)
+                if not code:
+                    results[idx] = {**out, "COD_ManualReview": f"{missing}, {why}"}
+                    continue
+                review = name_note(missing, r["LocationName"], cod.latest, code)
             results[idx] = {**out, "COD_OldPCode": code, "old_name": cod.name_of(cod.latest, l, code),
                             "new_code": code, "new_name": cod.name_of(cod.latest, l, code),
                             "relationship_class": "same_as_latest", "match_method": "identical_version",
-                            "a_in_b": "1.000", "b_in_a": "1.000", "similarity": "1.000", "COD_ManualReview": ""}
+                            "a_in_b": "1.000", "b_in_a": "1.000", "similarity": "1.000", "COD_ManualReview": review}
             continue
         if (l, src) not in pairs_present:
             results[idx] = {**out, "COD_ManualReview":
@@ -408,15 +442,22 @@ def map_distinct(dist: pd.DataFrame, vtab: pd.DataFrame, versions: pd.DataFrame,
             continue
 
         code, rows = lookup_change(changes, l, src, codes)
+        review = []
         if rows is None:
-            results[idx] = {**out, "COD_ManualReview":
-                            f"{'/'.join(codes)} not in change table {src}->latest admin{l}"}
-            continue
+            missing = f"{'/'.join(codes)} not in change table {src}->latest admin{l}"
+            code, why = cod.find_by_name(src, l, r["LocationName"], parent)
+            if code:
+                code, rows = lookup_change(changes, l, src, [code])
+                why = "" if rows is not None else f"'{r['LocationName']}' is {code} in COD {src}, " \
+                                                  f"which is not in the change table either"
+            if rows is None:
+                results[idx] = {**out, "COD_ManualReview": f"{missing}, {why}" if why else missing}
+                continue
+            review.append(name_note(missing, r["LocationName"], src, code))
         res = {**out, "COD_OldPCode": code}
         for f in CHANGE_FIELDS:
             res[f] = "|".join(_fmt(f, x) for x in rows[f])
         rels = set(rows["relationship_class"].dropna())
-        review = []
         if rows["new_code"].isna().all():
             review.append("removed: no unit of the latest COD overlaps it enough")
         for rel in ("merge", "split", "complex"):

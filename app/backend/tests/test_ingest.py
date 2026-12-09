@@ -17,7 +17,7 @@ DIST_COLS = ["PooledFundId", "PooledFundName", "ISO3", "LocationMappedCode", "Lo
              "LocationLatitude", "LocationPCode", "adminLevel", "OneGMS_PCode_Upgraded", "COD_SourceVersion",
              "COD_LatestVersion", "COD_OldPCode", "old_name", "new_code", "new_name", "relationship_class",
              "match_method", "a_in_b", "b_in_a", "similarity", "COD_SplitPCode", "COD_SplitName", "COD_SplitMethod",
-             "COD_ManualReview"]
+             "COD_ManualReview", "ParentPCode", "ParentName", "OneGMS_ParentPCode_Upgraded"]
 MAPPED_COLS = ["OneGMS_AdminLevel", "OneGMS_PCode", "OneGMS_PCode_Upgraded", "OneGMS_locationName", "PooledFundId",
                "PooledFundName", "CHFProjectCode", "LocationMappedCode", "Location1Longitude", "Location1Latitude",
                "Location2Longitude", "Location2Latitude", "BudgetAmount", "COD_ManualReview",
@@ -34,7 +34,7 @@ def _write(path: Path, cols, rows):
 
 
 def make_run(root: Path, run_id: str, split_resolved: bool, drop_line: bool = False, budget: str = "200",
-             latest: str = "v04") -> Path:
+             latest: str = "v04", parent_name: str = "Hirat") -> Path:
     d = root / run_id
     (d).mkdir(parents=True)
     (d / "manifest.json").write_text(json.dumps({
@@ -53,6 +53,7 @@ def make_run(root: Path, run_id: str, split_resolved: bool, drop_line: bool = Fa
          "match_method": "spatial", "a_in_b": "1.000", "b_in_a": "1.000", "similarity": "1.000"},
         {**base, "LocationName": "Gulran", "LocationLongitude": "61.7", "LocationLatitude": "34.9",
          "LocationPCode": "3008", "adminLevel": "2", "OneGMS_PCode_Upgraded": "AF3008", "COD_OldPCode": "AF3008",
+         "ParentPCode": "30", "ParentName": parent_name, "OneGMS_ParentPCode_Upgraded": "AF30",
          "old_name": "Gulran|Gulran", "new_code": "AF0101|AF0102", "new_name": "A|B",
          "relationship_class": "split|split", "match_method": "spatial|spatial", "a_in_b": "0.600|0.400",
          "b_in_a": "0.9|0.8", "similarity": "0.5|0.3", **split},
@@ -108,11 +109,15 @@ def test_reason_codes():
     assert reason_codes("split: point_at_old_centroid (the point is the old unit's centre; it falls in AF01 X); "
                         "largest area share: AF01 (0.557)") == ["SPLIT_UNRESOLVED"]
     assert reason_codes("") == []
+    assert reason_codes("matched by name: SU1701 not in latest COD v03 admin2 (source v03 = latest), "
+                        "'Adila' is SD05139 in COD v03") == ["NAME_MATCH"]
+    assert reason_codes("matched by name: SU1701 not in change table v02->latest admin2, 'Adila' is SD05139 in "
+                        "COD v02; split: check") == ["NAME_MATCH", "SPLIT_UNRESOLVED"]
 
 
 def test_ingest_two_runs_and_api(app, tmp_path):
     r1 = make_run(tmp_path, "20261201_100000", split_resolved=False)
-    r2 = make_run(tmp_path, "20261202_100000", split_resolved=True)
+    r2 = make_run(tmp_path, "20261202_100000", split_resolved=True, parent_name="Herat")
 
     s1 = ingest_run(r1)
     assert {k: s1[k] for k in ("run_id", "previous_run_id", "locations", "new_locations", "locations_review",
@@ -133,6 +138,15 @@ def test_ingest_two_runs_and_api(app, tmp_path):
     assert (gul.line_count, float(gul.budget_amount)) == (2, 1500.5)
     assert gul.relationship_class == "split" and gul.suggested_pcode is None
     assert gul.review_reasons == "SPLIT_UNRESOLVED"
+    # OneGMS parent: stored on the location (newest run wins), upgraded parent on the result
+    gul_loc = db.session.get(Location, gul.location_id)
+    assert (gul_loc.parent_pcode, gul_loc.parent_name) == ("30", "Herat")
+    assert gul.parent_pcode_upgraded == "AF30"
+    hirat = db.session.query(Location).filter_by(location_pcode="30").one()
+    assert hirat.parent_pcode is None and hirat.parent_name is None
+    ingest_run(r1, replace=True)   # an older run loaded again does not overwrite the newer parent
+    db.session.expire_all()
+    assert db.session.get(Location, gul.location_id).parent_name == "Herat"
 
     c = app.test_client()
     runs = c.get("/api/runs").get_json()
@@ -147,6 +161,11 @@ def test_ingest_two_runs_and_api(app, tmp_path):
     assert {i["suggested_pcode"] for i in page["items"]} == {"AF30", "AF0102"}
     assert c.get("/api/locations?run=20261201_100000&reason=SPLIT").get_json()["total"] == 1
     assert c.get("/api/locations?q=Gulran").get_json()["total"] == 1
+    gul_item = c.get("/api/locations?q=Gulran").get_json()["items"][0]
+    assert (gul_item["parent_pcode"], gul_item["parent_name"], gul_item["parent_pcode_upgraded"]) == ("30", "Herat", "AF30")
+    assert c.get("/api/locations?q=Herat").get_json()["total"] == 1
+    gul_detail = c.get(f"/api/locations/{gul_item['id']}").get_json()
+    assert gul_detail["location"]["parent_name"] == "Herat" and gul_detail["history"][0]["parent_pcode_upgraded"] == "AF30"
     filt = c.get("/api/locations/filters?run=20261201_100000").get_json()
     assert filt["reasons"] == ["SPLIT_UNRESOLVED"] and filt["funds"][0]["iso3"] == "AFG"
 
@@ -187,7 +206,7 @@ def test_diff_lines_and_cod(app, tmp_path):
     runs = {r["id"]: r for r in c.get("/api/runs").get_json()}
     assert runs["20261202_100000"]["diff_changed"] == 2 and runs["20261202_100000"]["lines_removed"] == 1
 
-    hirat = c.get("/api/locations?q=Hirat").get_json()["items"][0]["id"]
+    hirat = next(i["id"] for i in c.get("/api/locations?q=Hirat").get_json()["items"] if i["location_name"] == "Hirat")
     loc = c.get(f"/api/locations/{hirat}").get_json()
     assert loc["history"][0]["changed_fields"] == {"latest_version": ["v04", "v05"], "budget_amount": [200.0, 250.0]}
     assert [ln["budget_amount"] for ln in loc["lines"]] == [250.0]

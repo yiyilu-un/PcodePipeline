@@ -32,7 +32,7 @@ export default function RunDetailPage() {
 
       {r.previous_run_id && (
         <section className="card">
-          <h2>Changes since {runLabel(r.previous_run_id)} <Link className="small" to={`/compare?b=${r.id}`}>open comparison →</Link></h2>
+          <h2>Changes since {runLabel(r.previous_run_id)}</h2>
           <div className="stats compact">
             <Stat label="Locations changed" value={num(r.diff_changed)} sub={`${num(r.diff_mapping_changed)} in the mapping itself`} />
             <Stat label="New / gone locations" value={`+${num(r.diff_added)} / −${num(r.diff_removed)}`} />

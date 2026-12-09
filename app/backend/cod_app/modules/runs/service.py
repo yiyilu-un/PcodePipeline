@@ -8,11 +8,11 @@ from flask import request
 from sqlalchemy import case, func, or_, select
 
 from ...common.errors import BadRequest, NotFound
-from ...common.pagination import page_args
+from ...common.pagination import page_args, paginate
 from ...extensions import db
 from ..locations.models import Location, LocationResult
 from . import diff as diffmod
-from .models import Run, RunStep
+from .models import Run, RunStep, TemplateVersion
 
 RUN_FIELDS = ["id", "status", "started_at", "finished_at", "git_commit", "is_full", "previous_run_id",
               "n_lines", "n_locations", "n_locations_review", "n_lines_review", "ingested_at", "created_by",
@@ -42,6 +42,74 @@ def get_run(run_id: str) -> Run:
 def list_runs() -> list[dict]:
     runs = db.session.execute(select(Run).order_by(Run.id.desc())).scalars().all()
     return [run_dict(r) for r in runs]
+
+
+def template_versions() -> dict:
+    """OneGMS template to COD-version choices for a run, with filters and distributions."""
+    args = request.args
+    run_id = args.get("run") or latest_run_id()
+    if not run_id:
+        return {"run_id": None, "items": [], "total": 0, "page": 1, "page_size": 25,
+                "filters": {"funds": [], "iso3s": [], "years": [], "statuses": []},
+                "summary": {"templates": 0, "location_records": 0, "pcode_rows": 0,
+                            "statuses": [], "final_versions": []}}
+    get_run(run_id)
+    T = TemplateVersion
+    conditions = [T.run_id == run_id]
+    if args.get("fund"):
+        conditions.append(T.pooled_fund_id == int(args["fund"]))
+    if args.get("iso3"):
+        conditions.append(T.iso3 == args["iso3"].upper())
+    if args.get("year"):
+        conditions.append(T.allocation_year == int(args["year"]))
+    if args.get("status"):
+        conditions.append(T.mapping_status == args["status"])
+    if args.get("q"):
+        q = f"%{args['q']}%"
+        conditions.append(or_(T.pooled_fund_name.like(q), T.location_mapped_code.like(q),
+                              T.candidate_versions.like(q), T.final_cod_version.like(q), T.note.like(q)))
+
+    columns = {
+        "run_id": T.run_id, "pooled_fund_id": T.pooled_fund_id, "pooled_fund_name": T.pooled_fund_name,
+        "iso3": T.iso3, "allocation_year": T.allocation_year, "location_mapped_code": T.location_mapped_code,
+        "latest_cod_version": T.latest_cod_version, "candidate_versions": T.candidate_versions,
+        "candidate_validity": T.candidate_validity, "mapping_status": T.mapping_status,
+        "final_cod_version": T.final_cod_version, "location_records": T.location_records,
+        "pcode_rows": T.pcode_rows, "country_match_rule": T.country_match_rule, "note": T.note,
+    }
+    stmt = select(T.id.label("id"), *[col.label(key) for key, col in columns.items()]).where(*conditions)
+    out = paginate(db.session, stmt, columns, default_sort="pooled_fund_name", default_size=25)
+
+    filters_where = T.run_id == run_id
+    funds = db.session.execute(select(T.pooled_fund_id, T.pooled_fund_name, T.iso3).where(filters_where).distinct()
+                               .order_by(T.pooled_fund_name)).all()
+    iso3s = db.session.execute(select(T.iso3).where(filters_where, T.iso3.is_not(None)).distinct()
+                               .order_by(T.iso3)).scalars().all()
+    years = db.session.execute(select(T.allocation_year).where(filters_where, T.allocation_year.is_not(None)).distinct()
+                               .order_by(T.allocation_year.desc())).scalars().all()
+    statuses = db.session.execute(select(T.mapping_status).where(filters_where, T.mapping_status.is_not(None)).distinct()
+                                  .order_by(T.mapping_status)).scalars().all()
+
+    status_counts = db.session.execute(select(T.mapping_status, func.count()).where(*conditions)
+                                       .group_by(T.mapping_status).order_by(func.count().desc())).all()
+    version_counts = db.session.execute(select(T.final_cod_version, func.count()).where(*conditions)
+                                        .group_by(T.final_cod_version).order_by(func.count().desc())).all()
+    totals = db.session.execute(select(func.count(), func.coalesce(func.sum(T.location_records), 0),
+                                       func.coalesce(func.sum(T.pcode_rows), 0)).where(*conditions)).one()
+    out.update({
+        "run_id": run_id,
+        "filters": {
+            "funds": [{"id": fund_id, "name": name, "iso3": iso3} for fund_id, name, iso3 in funds],
+            "iso3s": iso3s, "years": years, "statuses": statuses,
+        },
+        "summary": {
+            "templates": totals[0], "location_records": totals[1], "pcode_rows": totals[2],
+            "statuses": [{"status": status or "(none)", "count": count} for status, count in status_counts],
+            "final_versions": [{"version": version or "(none)", "count": count}
+                               for version, count in version_counts],
+        },
+    })
+    return out
 
 
 def run_detail(run_id: str) -> dict:

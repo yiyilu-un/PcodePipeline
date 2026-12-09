@@ -4,7 +4,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
 import DataTable from '../components/DataTable'
 import { ErrorBox, ReasonChips } from '../components/ui'
-import { num, reasonLabel, runLabel, usd } from '../format'
+import { num, reasonLabel, runLabel } from '../format'
 
 const PAGE_SIZE = 25
 
@@ -13,8 +13,8 @@ export default function LocationsPage() {
   const nav = useNavigate()
   const params = Object.fromEntries(sp.entries())
   const page = Number(params.page || 1)
-  const sort = params.sort || 'budget_amount'
-  const dir = params.dir || 'desc'
+  const sort = params.sort === 'budget_amount' ? 'location_name' : params.sort || 'location_name'
+  const dir = params.sort === 'budget_amount' ? 'asc' : params.dir || 'asc'
 
   const set = (patch, resetPage = true) => {
     const next = { ...params, ...patch, ...(resetPage ? { page: '1' } : {}) }
@@ -29,7 +29,8 @@ export default function LocationsPage() {
   }, [q]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const runs = useQuery({ queryKey: ['runs'], queryFn: api.runs })
-  const filters = useQuery({ queryKey: ['filters', params.run], queryFn: () => api.locationFilters(params.run) })
+  const filters = useQuery({ queryKey: ['filters', params.run, params.fund],
+    queryFn: () => api.locationFilters({ run: params.run, fund: params.fund }) })
   const list = useQuery({
     queryKey: ['locations', params],
     queryFn: () => api.locations({ ...params, page, page_size: PAGE_SIZE, sort, dir }),
@@ -41,19 +42,28 @@ export default function LocationsPage() {
     { key: 'pooled_fund_name', label: 'Fund' },
     { key: 'location_mapped_code', label: 'Template' },
     { key: 'admin_level', label: 'Adm', align: 'right' },
-    { key: 'location_name', label: 'OneGMS name', render: (r) => <b>{r.location_name}</b> },
-    { key: 'pcode_upgraded', label: 'OneGMS P-code', render: (r) => <code>{r.pcode_upgraded}</code> },
-    { key: 'source_version', label: 'Version', render: (r) => r.source_version && <span>{r.source_version} → {r.latest_version}</span> },
-    { key: 'relationship_class', label: 'Change' },
     {
-      key: 'suggested_pcode', label: 'Suggested latest P-code',
-      render: (r) => r.suggested_pcode
-        ? <span><code>{r.suggested_pcode}</code> {r.suggested_name}</span>
-        : r.n_candidates > 1 ? <span className="muted">{r.n_candidates} candidates</span> : <span className="muted">–</span>,
+      key: 'parent_name', label: 'OneGMS parent',
+      render: (r) => r.parent_name || r.parent_pcode
+        ? <span>{r.parent_name} {r.parent_pcode && <code className="muted">{r.parent_pcode}</code>}</span>
+        : <span className="muted">–</span>,
     },
+    { key: 'location_name', label: 'OneGMS name', render: (r) => <b>{r.location_name}</b> },
+    { key: 'location_pcode', label: 'OneGMS P-code', render: (r) => <code>{r.location_pcode}</code> },
+    { key: 'pcode_upgraded', label: 'OneGMS upgraded P-code', render: (r) => <code>{r.pcode_upgraded}</code> },
+    { key: 'parent_pcode_upgraded', label: 'OneGMS upgraded parent P-code', render: (r) => r.parent_pcode_upgraded ? <code>{r.parent_pcode_upgraded}</code> : <span className="muted">–</span> },
+    { key: 'source_version', label: 'COD version (source → latest)', render: (r) => r.source_version && <span>{r.source_version} → {r.latest_version}</span> },
+    { key: 'relationship_class', label: 'COD change' },
+    {
+      key: 'suggested_pcode', label: 'Final suggested OneGMS P-code',
+      render: (r) => r.suggested_pcode
+        ? <code>{r.suggested_pcode}</code>
+        : <span className="muted">{r.n_candidates > 1 ? `${r.n_candidates} COD candidates` : '–'}</span>,
+    },
+    { key: 'suggested_name', label: 'Final suggested OneGMS name', render: (r) => r.suggested_name || <span className="muted">–</span> },
     { key: 'review_reasons', label: 'Review', render: (r) => <ReasonChips codes={r.review_reasons} /> },
     { key: 'line_count', label: 'Lines', align: 'right', render: (r) => num(r.line_count) },
-    { key: 'budget_amount', label: 'Budget', align: 'right', render: (r) => usd(r.budget_amount) },
+    { key: 'hpc_rows', label: 'HPC rows', align: 'right', render: (r) => r.hpc_rows ? num(r.hpc_rows) : <span className="muted">–</span> },
   ]
 
   return (
@@ -63,15 +73,27 @@ export default function LocationsPage() {
 
       <div className="filters">
         <label>Run
-          <select value={params.run || ''} onChange={(e) => set({ run: e.target.value })}>
+          <select value={params.run || ''} onChange={(e) => set({ run: e.target.value, fund: '', template: '', year: '' })}>
             <option value="">Latest</option>
             {(runs.data || []).map((r) => <option key={r.id} value={r.id}>{runLabel(r.id)}</option>)}
           </select>
         </label>
         <label>Fund
-          <select value={params.fund || ''} onChange={(e) => set({ fund: e.target.value })}>
+          <select value={params.fund || ''} onChange={(e) => set({ fund: e.target.value, template: '', year: '' })}>
             <option value="">All</option>
             {(f?.funds || []).map((x) => <option key={x.id} value={x.id}>{x.name} ({x.iso3})</option>)}
+          </select>
+        </label>
+        <label>Template
+          <select value={params.template || ''} onChange={(e) => set({ template: e.target.value })}>
+            <option value="">All</option>
+            {(f?.templates || []).map((x) => <option key={x} value={x}>{x}</option>)}
+          </select>
+        </label>
+        <label>Allocation year
+          <select value={params.year || ''} onChange={(e) => set({ year: e.target.value })}>
+            <option value="">All</option>
+            {(f?.years || []).map((x) => <option key={x} value={x}>{x}</option>)}
           </select>
         </label>
         <label>Review
@@ -81,13 +103,20 @@ export default function LocationsPage() {
             <option value="0">Clean</option>
           </select>
         </label>
+        <label>HPC data
+          <select value={params.hpc ?? ''} onChange={(e) => set({ hpc: e.target.value })}>
+            <option value="">All</option>
+            <option value="1">Has HPC data</option>
+            <option value="0">No HPC data</option>
+          </select>
+        </label>
         <label>Reason
           <select value={params.reason || ''} onChange={(e) => set({ reason: e.target.value })}>
             <option value="">Any</option>
             {(f?.reasons || []).map((x) => <option key={x} value={x}>{reasonLabel(x)}</option>)}
           </select>
         </label>
-        <label>Change
+        <label>COD change
           <select value={params.relationship || ''} onChange={(e) => set({ relationship: e.target.value })}>
             <option value="">Any</option>
             {(f?.relationships || []).map((x) => <option key={x} value={x}>{x}</option>)}

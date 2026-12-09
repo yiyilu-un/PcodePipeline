@@ -4,7 +4,9 @@ The CBPF extract has one row per project x location, so the same location repeat
 This script keeps one row per distinct (fund, template, admin level, location):
 
     PooledFundId, PooledFundName, ISO3, LocationMappedCode,
-    LocationName, LocationLongitude, LocationLatitude, LocationPCode, adminLevel, OneGMS_PCode_Upgraded
+    LocationName, LocationLongitude, LocationLatitude, LocationPCode, adminLevel, OneGMS_PCode_Upgraded,
+    ParentPCode, ParentName (raw Location<level-1>PCode/Name; the most frequent when a location appears under several
+    parents), OneGMS_ParentPCode_Upgraded
 
 EVERY filled level of a row is listed, not only the finest one. Row "Afghanistan > Hirat > Gulran" gives
     Hirat   62.203056  34.341944  30     adminLevel 1   (Location1Name/Longitude/Latitude/PCode)
@@ -51,7 +53,10 @@ ENV_FILE = Path(__file__).resolve().parent / ".env"
 API_URL = "https://cbpfapi.unocha.org/vo3/odata/GlobalGenericDataExtractSecure"
 MAX_LEVEL = 6
 OUT_COLUMNS = ["PooledFundId", "PooledFundName", "ISO3", "LocationMappedCode", "LocationName",
-               "LocationLongitude", "LocationLatitude", "LocationPCode", "adminLevel", "OneGMS_PCode_Upgraded"]
+               "LocationLongitude", "LocationLatitude", "LocationPCode", "adminLevel", "OneGMS_PCode_Upgraded",
+               "ParentPCode", "ParentName", "OneGMS_ParentPCode_Upgraded"]
+# the columns keyed() builds per OneGMS row (without the parent columns, which only the distinct table has)
+ROW_COLUMNS = OUT_COLUMNS[:OUT_COLUMNS.index("ParentPCode")]
 # one distinct location = these columns; also the key to look the mapped result up for every OneGMS row
 KEY = ["PooledFundId", "LocationMappedCode", "LocationName", "LocationLongitude", "LocationLatitude",
        "LocationPCode", "adminLevel"]
@@ -102,14 +107,14 @@ def keyed(levels: pd.DataFrame) -> pd.DataFrame:
         at = lv == str(i)
         for f in ("Longitude", "Latitude"):
             out.loc[at, f"Location{f}"] = levels.loc[at, f"Location{i}{f}"].fillna("").astype(str).str.strip()
-    return out[OUT_COLUMNS]
+    return out[ROW_COLUMNS]
 
 
 def all_levels(df: pd.DataFrame) -> pd.DataFrame:
     """Every filled admin level of every row as its own record: a row with Location1 (Hirat) and Location2 (Gulran)
     gives one record with adminLevel 1 (Location1Name/Longitude/Latitude/PCode) and one with adminLevel 2. A level is
     used when its name or its P-code is filled. OneGMS_PCode_Upgraded is computed on these records
-    (vt.upgrade_pcodes: prefix per fund and level)."""
+    (vt.upgrade_pcodes: country prefix, a child built from its parent's code)."""
     s = lambda c: df[c].fillna("").astype(str).str.strip()
     base = {"PooledFundId": s("PooledFundId"), "PooledFundName": s("PooledFundName"),
             "ISO3": df["CHFProjectCode"].map(vt.iso3_from_code), "LocationMappedCode": s("LocationMappedCode")}
@@ -120,12 +125,29 @@ def all_levels(df: pd.DataFrame) -> pd.DataFrame:
                              "LocationLongitude": s(f"Location{i}Longitude"),
                              "LocationLatitude": s(f"Location{i}Latitude"),
                              "LocationPCode": s(f"Location{i}PCode"),
-                             "adminLevel": str(i)}, index=df.index)
+                             "adminLevel": str(i),
+                             "ParentPCode": s(f"Location{i - 1}PCode") if i > 1 else "",
+                             "ParentName": s(f"Location{i - 1}Name") if i > 1 else "",
+                             "_chain": vt.ancestor_chain(df, pd.Series(str(i), index=df.index))}, index=df.index)
         part = part[(part["LocationName"] != "") | (part["LocationPCode"] != "")]
-        parts.append(part.drop_duplicates())  # drop repeats early: the raw extract has ~60k rows per level
-    out = pd.concat(parts, ignore_index=True).drop_duplicates()
-    out["OneGMS_PCode_Upgraded"] = vt.upgrade_pcodes(out["PooledFundName"], out["adminLevel"], out["LocationPCode"])
-    return out[OUT_COLUMNS]
+        # count repeats early (the raw extract has ~60k rows per level): the count picks the parent below
+        parts.append(part.groupby(list(part.columns), sort=False).size().reset_index(name="_n"))
+    out = pd.concat(parts, ignore_index=True)
+    out = out.groupby([c for c in out.columns if c != "_n"], sort=False)["_n"].sum().reset_index()
+    out["OneGMS_PCode_Upgraded"] = vt.upgrade_pcodes(out["PooledFundName"], out["adminLevel"], out["LocationPCode"],
+                                                     out["_chain"])
+    # the parent's upgraded P-code = what the parent got as a location of its own (one value per fund, level, code)
+    up = dict(zip(zip(out["PooledFundName"], out["adminLevel"], out["LocationPCode"]), out["OneGMS_PCode_Upgraded"]))
+    parent_level = (pd.to_numeric(out["adminLevel"], errors="coerce").fillna(0).astype(int) - 1).astype(str)
+    out["OneGMS_ParentPCode_Upgraded"] = [up.get((f, l, p), p) if p else ""
+                                          for f, l, p in zip(out["PooledFundName"], parent_level, out["ParentPCode"])]
+    # one parent per location: the one most OneGMS rows give (a filled parent before an empty one)
+    out["_filled"] = (out["ParentPCode"] != "") | (out["ParentName"] != "")
+    out = out.sort_values(["_filled", "_n"], ascending=False, kind="stable")
+    n_conflicts = int(out.drop_duplicates(KEY + ["ParentPCode", "ParentName"]).duplicated(KEY).sum())
+    if n_conflicts:
+        print(f"  {n_conflicts} locations appear under more than one parent; the most frequent parent is kept")
+    return out.drop_duplicates(KEY)[OUT_COLUMNS]
 
 
 def distinct_locations(df: pd.DataFrame) -> pd.DataFrame:

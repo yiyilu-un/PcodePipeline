@@ -70,6 +70,10 @@ cd app\frontend; npm install; npm run dev
 
 After `npm run build`, Flask also serves the built UI at http://127.0.0.1:8200.
 
+## BDT2 severity page
+
+`/bdt2` fills HPC IC severity into the BDT2 beneficiary-by-location data. The CSV is downloaded from the public BDT2 API (`BDT2_BENEFICIARY_URL`, group `US_Tranche1_2026` by default), kept in memory for 10 minutes and matched on request; nothing is stored. Matching is by exact P-code: BDT2 fund + P-code → OneGMS location of the latest run → its Final suggested OneGMS P-code → HPC row with cluster `HNRP`. The rules are in the project README, [P-code rules](../README.md#p-code-rules). Rows without a severity say why. "Download CSV" returns the BDT2 columns plus the match columns (`backend/cod_app/modules/bdt2/`).
+
 ## Tests
 
 ```powershell
@@ -95,7 +99,7 @@ A future master table goes into the group of its source. The Alembic version tab
 | `pcodeppl_cod_versions` | **Master.** COD version per country (HDX), with the run in which it was first seen and the run in which its status changed |
 | `pcodeppl_cod_pcodes` | **Master.** P-code per country × version × level. Each version is loaded once; the parent P-code comes from HDX `global_pcodes`. |
 | `pcodeppl_cod_change_builds`, `pcodeppl_cod_changes` | **Master.** change-table folder and its rows (old version → latest), each loaded once |
-| `pcodeppl_hpc_severities` | **Master.** HPC / JIAF severity per plan year × P-code × cluster (`hpc.csv`), versioned over runs (SCD2) |
+| `pcodeppl_hpc_severities` | **Master.** HPC / JIAF severity per plan year × P-code × cluster (`hpc.csv`), versioned over runs (SCD2). The match to OneGMS locations is not stored: it is a join at query time (HPC `Pcode` = the Final suggested OneGMS P-code of a location in the run whose COD change is one of the chosen classes, default merge / modified / unchanged / same_as_latest; `backend/cod_app/modules/hpc/matching.py`) |
 | `pcodeppl_runs` | run (`id` = run folder name), with the manifest, parameters, sources, status and counts |
 | `pcodeppl_run_steps` | step in the manifest |
 | `pcodeppl_run_template_versions` | template (fund × LocationMappedCode × allocation year) × run: the COD version the template was matched to (step 5) |
@@ -111,6 +115,6 @@ The SCD2 rules shared by the master tables are in `backend/cod_app/orm/scd2.py`.
 
 Review reasons are parsed from the `COD_ManualReview` text into codes, for example `SPLIT_UNRESOLVED` or `LEVEL_MISSING` (see `REASONS` in `backend/cod_app/modules/runs/ingest.py`).
 
-Pages: Runs, Run detail (changes since the previous run, COD updates), Compare (any two runs), Locations (history and OneGMS lines per location), and COD versions (versions, P-codes and change table per country).
+Pages: Runs, Run detail (changes since the previous run, COD updates), Locations (history and OneGMS lines per location), Templates (OneGMS template to COD-version decisions), HPC (current HPC/JIAF severity master data), and COD versions (versions, P-codes and change table per country).
 
 Planned next phases: review queue and decisions (P3); notifications (in-app, Teams, email) and Entra login (P4).

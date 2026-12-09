@@ -28,10 +28,14 @@ export default function LocationDetailPage() {
         <section className="card">
           <h2>OneGMS (as used in run {runLabel(cur.run_id)})</h2>
           <dl className="kv">
-            <dt>P-code (upgraded)</dt><dd><code>{cur.pcode_upgraded}</code></dd>
+            <dt>OneGMS upgraded P-code</dt><dd><code>{cur.pcode_upgraded}</code></dd>
+            <dt>OneGMS parent</dt><dd>{l.parent_pcode || l.parent_name
+              ? <>{l.parent_name || '–'} <code>{l.parent_pcode}</code></>
+              : <span className="muted">– (admin1)</span>}</dd>
+            <dt>OneGMS upgraded parent P-code</dt><dd>{cur.parent_pcode_upgraded ? <code>{cur.parent_pcode_upgraded}</code> : '–'}</dd>
             <dt>Source COD version</dt><dd>{cur.source_version || '–'}</dd>
             <dt>Name in source COD</dt><dd>{cur.old_name || '–'}</dd>
-            <dt>Lines / budget</dt><dd>{num(cur.line_count)} / {usd(cur.budget_amount)}</dd>
+            <dt>Lines</dt><dd>{num(cur.line_count)}</dd>
             <dt>Review</dt><dd><ReasonChips codes={cur.review_reasons} /></dd>
           </dl>
           {cur.review_text && <p className="review-text">{cur.review_text}</p>}
@@ -39,13 +43,14 @@ export default function LocationDetailPage() {
         <section className="card">
           <h2>Latest COD {cur.latest_version}</h2>
           <dl className="kv">
-            <dt>Change</dt><dd>{cur.relationship_class || '–'} {cur.match_method && <span className="muted">({cur.match_method})</span>}</dd>
-            <dt>Suggested P-code</dt><dd>{cur.suggested_pcode ? <><code>{cur.suggested_pcode}</code> {cur.suggested_name}</> : '–'}</dd>
+            <dt>COD change</dt><dd>{cur.relationship_class || '–'} {cur.match_method && <span className="muted">({cur.match_method})</span>}</dd>
+            <dt>Final suggested OneGMS P-code</dt><dd>{cur.suggested_pcode ? <code>{cur.suggested_pcode}</code> : '–'}</dd>
+            <dt>Final suggested OneGMS name</dt><dd>{cur.suggested_name || '–'}</dd>
             {cur.split_method && <><dt>Split placed by</dt><dd>{cur.split_method}</dd></>}
           </dl>
           {cur.candidates.length > 0 && (
             <table className="mini wide">
-              <thead><tr><th>Candidate</th><th>Name</th><th>Change</th><th className="num">old in new</th><th className="num">new in old</th><th className="num">Similarity</th></tr></thead>
+              <thead><tr><th>COD candidate P-code</th><th>COD name</th><th>COD change</th><th className="num">old in new</th><th className="num">new in old</th><th className="num">Similarity</th></tr></thead>
               <tbody>
                 {cur.candidates.map((c, i) => (
                   <tr key={i} className={c.new_code === cur.suggested_pcode ? 'hl' : ''}>
@@ -63,7 +68,7 @@ export default function LocationDetailPage() {
         <h2>History across runs</h2>
         <table className="mini wide">
           <thead>
-            <tr><th>Run</th><th>Source → latest</th><th>Change</th><th>Suggested</th><th>Review</th><th className="num">Lines</th><th>Changed vs run before</th></tr>
+            <tr><th>Run</th><th>COD source → latest</th><th>COD change</th><th>Final suggested OneGMS P-code</th><th>Review</th><th className="num">Lines</th><th>Changed vs run before</th></tr>
           </thead>
           <tbody>
             {history.map((h) => (
@@ -75,7 +80,7 @@ export default function LocationDetailPage() {
                 <td><ReasonChips codes={h.review_reasons} /></td>
                 <td className="num">{num(h.line_count)}</td>
                 <td className="small">
-                  {Object.entries(h.changed_fields).map(([f, [o, n]]) => (
+                  {Object.entries(h.changed_fields).filter(([f]) => f !== 'budget_amount').map(([f, [o, n]]) => (
                     <div key={f}>{fieldLabel(f)}: <s>{fmtValue(f, o)}</s> → <b>{fmtValue(f, n)}</b></div>
                   ))}
                 </td>
@@ -83,6 +88,30 @@ export default function LocationDetailPage() {
             ))}
           </tbody>
         </table>
+      </section>
+
+      <section className="card">
+        <h2>HPC severity at this location <span className="muted small">(current HPC data whose P-code equals the Final suggested OneGMS P-code of run {runLabel(data.hpc.run_id)}, when the COD change is {data.hpc.classes.join(', ')})</span></h2>
+        {data.hpc.rows.length === 0 ? (
+          <p className="muted">{!data.hpc.code ? 'No Final suggested OneGMS P-code with one of these COD changes.' : <>No HPC rows for <code>{data.hpc.code}</code>.</>}</p>
+        ) : (
+          <table className="mini wide">
+            <thead>
+              <tr><th>Year</th><th>Cluster</th><th>HPC P-code / Final suggested OneGMS name</th><th>HPC location</th><th className="num">Adm</th><th className="num">Severity</th><th className="num">IC severity</th><th className="num">People in need</th><th className="num">Targeted</th><th className="num">Reached</th></tr>
+            </thead>
+            <tbody>
+              {data.hpc.rows.map((h) => (
+                <tr key={`${h.plan_year}|${h.pcode}|${h.cluster}`}>
+                  <td>{h.plan_year}</td><td>{h.cluster}</td>
+                  <td><code>{h.pcode}</code> <span className="muted small">{h.new_name}</span></td>
+                  <td className="small">{h.disaggregation_location}</td><td className="num">{h.adm_level}</td>
+                  <td className="num">{h.severity ?? ''}</td><td className="num">{h.ic_severity ?? ''}</td>
+                  <td className="num">{num(h.people_in_need)}</td><td className="num">{num(h.people_targeted)}</td><td className="num">{num(h.people_reached)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
       </section>
 
       <section className="card">
