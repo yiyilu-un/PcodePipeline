@@ -2,7 +2,7 @@
 Fill the 'PAK Locations 2026.xlsx' template with the HDX COD-AB units (new P-codes).
 
 - Keeps rows 1-16 of the template (title block + table header); clears everything from row 17 down.
-- One row per unit of pak_admin0..4 in data/pak_admin_boundaries.xlsx:
+- One row per unit of pak_admin0..4 in data/pak_admin_boundaries.xlsx, XJK (Kashmir, adm0_pcode XJK) skipped:
     names  = adm[N]_name   codes = adm[N]_pcode   level = N   parent code = adm[N-1]_pcode
 - Latitude / Longitude come from the GDB layer pak_adminpoints (matched on pcode; they lie inside their unit).
   Units with no point there get polygon.representative_point() (always inside the polygon).
@@ -27,6 +27,7 @@ coord = {r.pcode: (r.geometry.y, r.geometry.x) for r in pts.itertuples()}
 rows, fallback = [], 0
 for n in range(5):
     t = pd.read_excel(REF, sheet_name=f"pak_admin{n}", dtype=str)
+    t = t[t["adm0_pcode"] == "PAK"]  # skip XJK
     poly = pyogrio.read_dataframe(GDB, layer=f"pak_admin{n}").set_index(f"adm{n}_pcode").geometry
     for _, r in t.sort_values(f"adm{n}_pcode").iterrows():
         pc = r[f"adm{n}_pcode"]
@@ -49,5 +50,9 @@ for lvl_row in range(4, 11):               # rows 5-11 hold "0th Level" ... "6th
 for i, row in enumerate(rows):
     for c, v in enumerate(row, 1):
         cell = ws.cell(first + i, c, v); cell._style = copy(styles[c - 1])
-DST.parent.mkdir(exist_ok=True); wb.save(DST)
+DST.parent.mkdir(exist_ok=True)
+try:
+    wb.save(DST)
+except PermissionError:  # open in Excel: write next to it under another name
+    DST = DST.with_name(DST.stem + "_new.xlsx"); wb.save(DST)
 print(len(rows), "rows;", fallback, "coordinates from representative_point ->", DST)
