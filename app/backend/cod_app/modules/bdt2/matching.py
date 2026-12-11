@@ -1,8 +1,9 @@
 """Match BDT2 beneficiary rows to HPC HNRP IC severity, by exact P-code only.
 
     1. (PFId, Pcode) -> OneGMS location(s) of the run (pooled fund, OneGMS P-code)
-    2. their Final suggested OneGMS P-code, when the COD change is one of the chosen classes
-    3. the current HPC row of that P-code with cluster HNRP -> IC severity
+    2. their Final suggested P-code (COD), when the COD change is one of the chosen classes
+    3. the current HPC row of that P-code with cluster HNRP whose plan year is an allocation year of the location's
+       OneGMS lines (the newest such year) -> IC severity
 A row without an IC severity says at which step it stopped and what HPC holds for the P-code.
 """
 from __future__ import annotations
@@ -14,9 +15,10 @@ from collections import defaultdict
 from sqlalchemy import select
 
 from ...extensions import db
+from ...orm.scd2 import as_of
 from ..hpc.matching import class_of
 from ..hpc.models import HpcSeverity
-from ..locations.models import Location, LocationResult
+from ..locations.models import Location, LocationResult, OnegmsLocation
 
 CLUSTER = "HNRP"
 # match_result code -> label
@@ -24,8 +26,9 @@ RESULTS = {
     "matched": "Matched",
     "no_country_data": "HPC has no HNRP data for this country",
     "different_codes": "HPC uses different area codes",
-    "no_suggested": "No Final suggested OneGMS P-code",
+    "no_suggested": "No Final suggested P-code (COD)",
     "not_in_hpc": "P-code not in HPC",
+    "year_mismatch": "HPC plan year is not an allocation year",
     "not_in_master": "P-code not in OneGMS location master",
 }
 # ISO3 -> HPC admin0 P-code where HPC does not use the ISO3 itself
@@ -34,7 +37,7 @@ HPC_ADMIN0 = {"AFG": "AF", "BFA": "BF", "BGD": "BD", "CMR": "CM", "CAF": "CF", "
               "SLV": "SV", "SOM": "SO", "SSD": "SS", "SYR": "SY", "UGA": "UG", "UKR": "UA", "VEN": "VE", "YEM": "YE"}
 
 ADDED_COLUMNS = {
-    "suggested_pcode": "Final suggested OneGMS P-code", "suggested_name": "Final suggested OneGMS name",
+    "suggested_pcode": "Final suggested P-code (COD)", "suggested_name": "Final suggested name (COD)",
     "ic_severity": "HPC HNRP IC severity", "hpc_location": "HPC location", "plan_year": "HPC plan year",
     "match_label": "Match result", "reason": "Reason", "name_check": "Name check",
 }
@@ -53,18 +56,25 @@ class Reference:
         L, R, H = Location, LocationResult, HpcSeverity
         self.results = defaultdict(list)
         self.iso_of_fund: dict[str, str] = {}
-        for r in db.session.execute(select(L.pooled_fund_id, L.iso3, L.location_pcode, R.pcode_upgraded,
+        for r in db.session.execute(select(L.id, L.pooled_fund_id, L.iso3, L.location_pcode, R.pcode_upgraded,
                                            R.suggested_pcode, R.suggested_name, R.relationship_class, R.review_text)
                                     .join(R, R.location_id == L.id).where(R.run_id == run_id)):
             self.results[(str(r.pooled_fund_id), r.location_pcode)].append(r)
             if r.iso3:
                 self.iso_of_fund[str(r.pooled_fund_id)] = r.iso3
+        O = OnegmsLocation
+        self.years = defaultdict(set)     # location id -> allocation years of its lines as of the run
+        for location_id, year in db.session.execute(select(O.location_id, O.allocation_year).distinct().where(
+                O.location_id.is_not(None), O.allocation_year.is_not(None), as_of(O, run_id))):
+            self.years[location_id].add(year)
         current = H.valid_to_run_id.is_(None)
         self.hnrp = {}          # pcode -> newest plan year's row
+        self.hnrp_years = defaultdict(dict)   # pcode -> plan year -> row
         self.by_country = defaultdict(list)
         for h in db.session.execute(select(H.pcode, H.admin0_pcode, H.disaggregation_location, H.ic_severity,
                                            H.plan_year).where(current, H.cluster == CLUSTER).order_by(H.plan_year)):
             self.hnrp[h.pcode] = h
+            self.hnrp_years[h.pcode][h.plan_year] = h
         for h in self.hnrp.values():
             self.by_country[h.admin0_pcode].append(h)
         self.clusters = defaultdict(set)
@@ -93,7 +103,12 @@ class Reference:
         good = [r for r in found if class_of(r.relationship_class) in self.classes and r.suggested_pcode]
         codes = sorted({r.suggested_pcode for r in good})
         names = sorted({r.suggested_name for r in good if r.suggested_name})
-        rows = [self.hnrp[c] for c in codes if c in self.hnrp]
+        rows = []
+        for c in codes:   # per code, the newest HPC plan year that is an allocation year of one of its locations
+            years = set().union(*(self.years[r.id] for r in good if r.suggested_pcode == c))
+            year = max((y for y in years if y in self.hnrp_years.get(c, {})), default=None)
+            if year is not None:
+                rows.append(self.hnrp_years[c][year])
         out = {"iso3": iso3, "suggested_pcode": "|".join(codes), "suggested_name": "|".join(names),
                "ic_severity": "|".join(str(h.ic_severity) for h in rows if h.ic_severity is not None),
                "hpc_location": "|".join(h.disaggregation_location or "" for h in rows),
@@ -115,6 +130,13 @@ class Reference:
             return done("no_suggested", f"Pipeline: {why}. {hpc}")
         if not a0:
             return done("no_country_data", no_country)
+        in_hpc = [c for c in codes if c in self.hnrp_years]
+        if in_hpc:
+            allocated = sorted(set().union(*(self.years[r.id] for r in good)))
+            plan = sorted({y for c in in_hpc for y in self.hnrp_years[c]})
+            return done("year_mismatch", f"HPC has {', '.join(in_hpc)} for plan year {', '.join(map(str, plan))}; "
+                                         f"the OneGMS location has lines in allocation year "
+                                         f"{', '.join(map(str, allocated)) or 'none'}")
         country = self.by_country[a0]
         said = "; ".join(self.hpc_says(c) for c in codes)
         if all("_" in (h.pcode or "") for h in country):

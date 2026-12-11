@@ -67,6 +67,18 @@ def refresh_country_crosswalk_cmd():
     _echo(refresh_country_crosswalk())
 
 
+@cod_cli.command("sync-pcode-master")
+@click.option("--iso3", multiple=True, help="country to load, repeatable (default: every COD country)")
+@click.option("--latest-only", is_flag=True, help="only the current HDX version, skip the source.coop history")
+def sync_pcode_master_cmd(iso3: tuple[str, ...], latest_only: bool):
+    """Load pcodeppl_cod_pcode_master: latest P-codes from HDX, older versions from source.coop."""
+    from ..cod.pcode_master import sync_pcode_master
+    result = sync_pcode_master(list(iso3) or None, history=not latest_only, progress=click.echo)
+    _echo({k: v for k, v in result.items() if k != "failed"})
+    for country, error in result["failed"].items():
+        click.echo(f"FAILED {country}: {error}")
+
+
 @cod_cli.command("rebuild-diffs")
 def rebuild_diffs_cmd():
     """Recompute previous_run_id and the stored diff of every run."""

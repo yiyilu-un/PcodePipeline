@@ -15,8 +15,8 @@ CSV = """PFId,PFName,Pcode,LocPath,AdminName,TotTarg,TotAch,TotProjects
 """
 
 
-def _hpc(pcode, cluster, ic):
-    return HpcSeverity(row_key=f"2026|{pcode}|{cluster}", plan_year=2026, pcode=pcode, cluster=cluster, ic_severity=ic,
+def _hpc(pcode, cluster, ic, year=2025):   # the Hirat line of make_run is allocated in 2025
+    return HpcSeverity(row_key=f"{year}|{pcode}|{cluster}", plan_year=year, pcode=pcode, cluster=cluster, ic_severity=ic,
                        admin0_pcode="AF", disaggregation_location="Hirat>Hirat", row_hash="x", change_type="new",
                        valid_from_run_id="20261201_100000")
 
@@ -42,3 +42,10 @@ def test_bdt2_matching(app, tmp_path, monkeypatch):  # noqa: F811
     export = list(csv.DictReader(io.StringIO(c.get("/api/bdt2/export").data.decode("utf-8-sig"))))
     assert len(export) == 3 and export[0]["HPC HNRP IC severity"] == "4" and export[0]["TotTarg"] == "100"
     assert export[2]["AdminName"] == "'=Nowhere"   # not run as a formula by Excel
+
+    # HPC plan year must be an allocation year of the location's OneGMS lines
+    HpcSeverity.query.update({"plan_year": 2026})
+    db.session.commit()
+    row = {r["pcode"]: r for r in c.get("/api/bdt2").get_json()["items"]}["30"]
+    assert (row["match_result"], row["ic_severity"]) == ("year_mismatch", "")
+    assert "plan year 2026" in row["reason"] and "allocation year 2025" in row["reason"]

@@ -15,7 +15,7 @@ L, R = Location, LocationResult
 LIST_COLUMNS = {
     "id": L.id, "pooled_fund_id": L.pooled_fund_id, "pooled_fund_name": L.pooled_fund_name, "iso3": L.iso3,
     "location_mapped_code": L.location_mapped_code, "admin_level": L.admin_level, "location_name": L.location_name,
-    "location_pcode": L.location_pcode, "parent_pcode": L.parent_pcode, "parent_name": L.parent_name,
+    "location_pcode": L.location_pcode, "allocation_year": L.allocation_year, "parent_pcode": L.parent_pcode, "parent_name": L.parent_name,
     "parent_pcode_upgraded": R.parent_pcode_upgraded, "pcode_upgraded": R.pcode_upgraded, "source_version": R.source_version,
     "latest_version": R.latest_version, "old_pcode": R.old_pcode, "old_name": R.old_name,
     "relationship_class": R.relationship_class, "suggested_pcode": R.suggested_pcode,
@@ -24,10 +24,10 @@ LIST_COLUMNS = {
 }
 
 
-def _hpc_rows(column=None):
+def _hpc_rows(run_id: str, column=None):
     """Correlated: current HPC rows matched by the outer result R (default COD change classes; hpc/matching.py)."""
     from ..hpc.matching import hpc_rows_for_result
-    return hpc_rows_for_result(R.suggested_pcode, R.relationship_class, column=column)
+    return hpc_rows_for_result(R, run_id, column=column)
 
 
 def _bool(v: str | None):
@@ -39,7 +39,7 @@ def list_locations() -> dict:
     run_id = a.get("run") or latest_run_id()
     if not run_id:
         return {"items": [], "total": 0, "page": 1, "page_size": 25, "run_id": None}
-    hpc_rows = _hpc_rows(func.count()).scalar_subquery()
+    hpc_rows = _hpc_rows(run_id, func.count()).scalar_subquery()
     columns = {**LIST_COLUMNS, "hpc_rows": hpc_rows}
     stmt = (select(*[c.label(k) for k, c in columns.items()])
             .join(R, R.location_id == L.id).where(R.run_id == run_id))
@@ -59,7 +59,7 @@ def list_locations() -> dict:
             lines_as_of(run_id),
         ).exists())
     if a.get("hpc") in ("0", "1"):
-        has_hpc = _hpc_rows().exists()
+        has_hpc = _hpc_rows(run_id).exists()
         stmt = stmt.where(has_hpc if a["hpc"] == "1" else ~has_hpc)
     if a.get("reason"):
         stmt = stmt.where(R.review_reasons.like(f"%{a['reason']}%"))
@@ -149,7 +149,7 @@ def location_detail(location_id: int) -> dict:
         "hpc": _hpc_detail(results[0][0]),
         "location": {k: getattr(loc, k) for k in (
             "id", "pooled_fund_id", "pooled_fund_name", "iso3", "location_mapped_code", "location_name", "longitude",
-            "latitude", "location_pcode", "admin_level", "parent_pcode", "parent_name", "first_seen_run_id", "last_seen_run_id")},
+            "latitude", "location_pcode", "admin_level", "allocation_year", "parent_pcode", "parent_name", "first_seen_run_id", "last_seen_run_id")},
         "history": history,
         "lines_as_of": as_of,
         "lines": [{"line_key": ln.line_key, "chf_project_code": ln.chf_project_code,
@@ -163,11 +163,11 @@ def location_detail(location_id: int) -> dict:
 
 
 def _hpc_detail(result: LocationResult) -> dict:
-    """Current HPC rows whose Pcode is this result's Final suggested OneGMS P-code, when its COD change is one of the
-    default classes (hpc/matching.py)."""
-    from ..hpc.matching import DEFAULT_CLASSES, H, class_of, hpc_current
+    """Current HPC rows matched by this result (hpc/matching.py): its Final suggested P-code (COD), a default COD
+    change class, and a plan year in which the location has OneGMS lines."""
+    from ..hpc.matching import DEFAULT_CLASSES, H, class_of, hpc_rows_for_result
     code = result.suggested_pcode if class_of(result.relationship_class) in DEFAULT_CLASSES else None
-    rows = db.session.execute(select(H).where(hpc_current, H.pcode == code).order_by(
+    rows = db.session.execute(select(H).where(H.id.in_(hpc_rows_for_result(result, result.run_id))).order_by(
         H.plan_year.desc(), H.cluster)).scalars().all() if code else []
     return {"run_id": result.run_id, "code": code, "classes": list(DEFAULT_CLASSES), "rows": [
         {"plan_year": h.plan_year, "cluster": h.cluster, "global_cluster_name": h.global_cluster_name,

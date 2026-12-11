@@ -28,11 +28,11 @@ export default function LocationDetailPage() {
         <section className="card">
           <h2>OneGMS (as used in run {runLabel(cur.run_id)})</h2>
           <dl className="kv">
-            <dt>OneGMS upgraded P-code</dt><dd><code>{cur.pcode_upgraded}</code></dd>
+            <dt>OneGMS normalized P-code</dt><dd><code>{cur.pcode_upgraded}</code></dd>
             <dt>OneGMS parent</dt><dd>{l.parent_pcode || l.parent_name
               ? <>{l.parent_name || '–'} <code>{l.parent_pcode}</code></>
               : <span className="muted">– (admin1)</span>}</dd>
-            <dt>OneGMS upgraded parent P-code</dt><dd>{cur.parent_pcode_upgraded ? <code>{cur.parent_pcode_upgraded}</code> : '–'}</dd>
+            <dt>OneGMS normalized parent P-code</dt><dd>{cur.parent_pcode_upgraded ? <code>{cur.parent_pcode_upgraded}</code> : '–'}</dd>
             <dt>Source COD version</dt><dd>{cur.source_version || '–'}</dd>
             <dt>Name in source COD</dt><dd>{cur.old_name || '–'}</dd>
             <dt>Lines</dt><dd>{num(cur.line_count)}</dd>
@@ -44,8 +44,8 @@ export default function LocationDetailPage() {
           <h2>Latest COD {cur.latest_version}</h2>
           <dl className="kv">
             <dt>COD change</dt><dd>{cur.relationship_class || '–'} {cur.match_method && <span className="muted">({cur.match_method})</span>}</dd>
-            <dt>Final suggested OneGMS P-code</dt><dd>{cur.suggested_pcode ? <code>{cur.suggested_pcode}</code> : '–'}</dd>
-            <dt>Final suggested OneGMS name</dt><dd>{cur.suggested_name || '–'}</dd>
+            <dt>Final suggested P-code (COD)</dt><dd>{cur.suggested_pcode ? <code>{cur.suggested_pcode}</code> : '–'}</dd>
+            <dt>Final suggested name (COD)</dt><dd>{cur.suggested_name || '–'}</dd>
             {cur.split_method && <><dt>Split placed by</dt><dd>{cur.split_method}</dd></>}
           </dl>
           {cur.candidates.length > 0 && (
@@ -68,7 +68,7 @@ export default function LocationDetailPage() {
         <h2>History across runs</h2>
         <table className="mini wide">
           <thead>
-            <tr><th>Run</th><th>COD source → latest</th><th>COD change</th><th>Final suggested OneGMS P-code</th><th>Review</th><th className="num">Lines</th><th>Changed vs run before</th></tr>
+            <tr><th>Run</th><th>COD source → latest</th><th>COD change</th><th>Final suggested P-code (COD)</th><th>Review</th><th className="num">Lines</th><th>Changed vs run before</th></tr>
           </thead>
           <tbody>
             {history.map((h) => (
@@ -91,13 +91,13 @@ export default function LocationDetailPage() {
       </section>
 
       <section className="card">
-        <h2>HPC severity at this location <span className="muted small">(current HPC data whose P-code equals the Final suggested OneGMS P-code of run {runLabel(data.hpc.run_id)}, when the COD change is {data.hpc.classes.join(', ')})</span></h2>
+        <h2>HPC severity at this location <span className="muted small">(current HPC data whose P-code equals the Final suggested P-code (COD) of run {runLabel(data.hpc.run_id)}, when the COD change is {data.hpc.classes.join(', ')})</span></h2>
         {data.hpc.rows.length === 0 ? (
-          <p className="muted">{!data.hpc.code ? 'No Final suggested OneGMS P-code with one of these COD changes.' : <>No HPC rows for <code>{data.hpc.code}</code>.</>}</p>
+          <p className="muted">{!data.hpc.code ? 'No Final suggested P-code (COD) with one of these COD changes.' : <>No HPC rows for <code>{data.hpc.code}</code>.</>}</p>
         ) : (
           <table className="mini wide">
             <thead>
-              <tr><th>Year</th><th>Cluster</th><th>HPC P-code / Final suggested OneGMS name</th><th>HPC location</th><th className="num">Adm</th><th className="num">Severity</th><th className="num">IC severity</th><th className="num">People in need</th><th className="num">Targeted</th><th className="num">Reached</th></tr>
+              <tr><th>Year</th><th>Cluster</th><th>HPC P-code / Final suggested name (COD)</th><th>HPC location</th><th className="num">Adm</th><th className="num">Severity</th><th className="num">IC severity</th><th className="num">People in need</th><th className="num">Targeted</th><th className="num">Reached</th></tr>
             </thead>
             <tbody>
               {data.hpc.rows.map((h) => (

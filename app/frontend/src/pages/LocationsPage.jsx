@@ -41,6 +41,7 @@ export default function LocationsPage() {
   const columns = [
     { key: 'pooled_fund_name', label: 'Fund' },
     { key: 'location_mapped_code', label: 'Template' },
+    { key: 'allocation_year', label: 'Allocation year', render: (r) => r.allocation_year ? r.allocation_year.split('|').join(', ') : <span className="muted">–</span> },
     { key: 'admin_level', label: 'Adm', align: 'right' },
     {
       key: 'parent_name', label: 'OneGMS parent',
@@ -50,17 +51,17 @@ export default function LocationsPage() {
     },
     { key: 'location_name', label: 'OneGMS name', render: (r) => <b>{r.location_name}</b> },
     { key: 'location_pcode', label: 'OneGMS P-code', render: (r) => <code>{r.location_pcode}</code> },
-    { key: 'pcode_upgraded', label: 'OneGMS upgraded P-code', render: (r) => <code>{r.pcode_upgraded}</code> },
-    { key: 'parent_pcode_upgraded', label: 'OneGMS upgraded parent P-code', render: (r) => r.parent_pcode_upgraded ? <code>{r.parent_pcode_upgraded}</code> : <span className="muted">–</span> },
+    { key: 'pcode_upgraded', label: 'OneGMS normalized P-code', render: (r) => <code>{r.pcode_upgraded}</code> },
+    { key: 'parent_pcode_upgraded', label: 'OneGMS normalized parent P-code', render: (r) => r.parent_pcode_upgraded ? <code>{r.parent_pcode_upgraded}</code> : <span className="muted">–</span> },
     { key: 'source_version', label: 'COD version (source → latest)', render: (r) => r.source_version && <span>{r.source_version} → {r.latest_version}</span> },
     { key: 'relationship_class', label: 'COD change' },
     {
-      key: 'suggested_pcode', label: 'Final suggested OneGMS P-code',
+      key: 'suggested_pcode', label: 'Final suggested P-code (COD)',
       render: (r) => r.suggested_pcode
         ? <code>{r.suggested_pcode}</code>
         : <span className="muted">{r.n_candidates > 1 ? `${r.n_candidates} COD candidates` : '–'}</span>,
     },
-    { key: 'suggested_name', label: 'Final suggested OneGMS name', render: (r) => r.suggested_name || <span className="muted">–</span> },
+    { key: 'suggested_name', label: 'Final suggested name (COD)', render: (r) => r.suggested_name || <span className="muted">–</span> },
     { key: 'review_reasons', label: 'Review', render: (r) => <ReasonChips codes={r.review_reasons} /> },
     { key: 'line_count', label: 'Lines', align: 'right', render: (r) => num(r.line_count) },
     { key: 'hpc_rows', label: 'HPC rows', align: 'right', render: (r) => r.hpc_rows ? num(r.hpc_rows) : <span className="muted">–</span> },

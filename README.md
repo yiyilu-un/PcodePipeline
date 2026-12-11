@@ -157,7 +157,7 @@ Not placed → `COD_ManualReview` starts with `split: <method> (<where the point
 
 How a OneGMS location gets its P-code in the latest COD. Everything that is not a clean match is written to `COD_ManualReview` (the review reason in the app).
 
-**1. Upgraded P-code** (`OneGMS_PCode_Upgraded`, `build_onegms_cod_candidate_mapping.upgrade_pcodes`). OneGMS P-codes that are only digits (or digits-digits, Haiti `731-09`) are rebuilt the way COD builds them: a child code is its parent's code plus its own digits.
+**1. OneGMS normalized P-code** (`OneGMS_PCode_Upgraded`, `build_onegms_cod_candidate_mapping.upgrade_pcodes`). OneGMS P-codes that are only digits (or digits-digits, Haiti `731-09`) are rebuilt the way COD builds them: a child code is its parent's code plus its own digits.
 
 | Level | Rule | Examples |
 |---|---|---|
@@ -183,9 +183,9 @@ How a OneGMS location gets its P-code in the latest COD. Everything that is not 
 
 Example: Sudan admin2 `SU1701` Adila, source v02. `SU1701` is not in COD v02; Adila is `SD05139` in v02; `SD05139` → latest `SD05139` Adila.
 
-**4. Final suggested OneGMS P-code** (`suggested_pcode`). The new P-code when there is exactly one candidate, or the split placed by the map point (Step 3 above); otherwise empty.
+**4. Final suggested P-code (COD)** (`suggested_pcode`). The new P-code when there is exactly one candidate, or the split placed by the map point (Step 3 above); otherwise empty.
 
-**5. HPC match** (app HPC, Locations and BDT2 pages). An HPC row is matched when its `Pcode` equals the Final suggested OneGMS P-code and the location's COD change is one of merge, modified, unchanged, same_as_latest (selectable on the HPC and BDT2 pages). Exact P-code only. The BDT2 page adds a step before it: BDT2 fund + P-code → OneGMS location (pooled fund, OneGMS P-code); the IC severity comes from the HPC row of cluster `HNRP`.
+**5. HPC match** (app HPC, Locations and BDT2 pages). An HPC row is matched when its `Pcode` equals the Final suggested P-code (COD) and the location's COD change is one of merge, modified, unchanged, same_as_latest (selectable on the HPC and BDT2 pages). Exact P-code only. The BDT2 page adds a step before it: BDT2 fund + P-code → OneGMS location (pooled fund, OneGMS P-code); the IC severity comes from the HPC row of cluster `HNRP`.
 
 ## Supporting scripts
 

@@ -9,7 +9,7 @@ import pandas as pd
 
 from ...extensions import db
 from ...orm.audit import acting_as
-from .models import CountryCrosswalk
+from .models import CodVersion, CountryCrosswalk
 
 COD_METADATA_URL = ("https://data.humdata.org/dataset/70f1cb54-a30c-43b2-a751-44e77d8f5ade/resource/"
                     "6f58b11a-89f3-4ebe-b352-5e08b728d34f/download/global_admin_boundaries_metadata_latest.csv")
@@ -41,6 +41,26 @@ def _convert(v, kind):
             str: str}[kind](v)
 
 
+def country_names() -> dict[str, str]:
+    """iso3 -> COD country name, from pcodeppl_country_crosswalk (countries with a pooled fund)."""
+    rows = db.session.execute(db.select(CountryCrosswalk.cod_country_iso3, CountryCrosswalk.cod_country_name)
+                              .where(CountryCrosswalk.cod_country_iso3.is_not(None)).distinct()).all()
+    return {iso3: name for iso3, name in rows if name}
+
+
+def fill_version_country_names() -> int:
+    """Fill empty pcodeppl_cod_versions.country_name from the crosswalk. Does not commit."""
+    names = country_names()
+    blank = db.session.execute(db.select(CodVersion).where(
+        db.or_(CodVersion.country_name.is_(None), CodVersion.country_name == ""))).scalars().all()
+    filled = 0
+    for v in blank:
+        if v.iso3 in names:
+            v.country_name = names[v.iso3]
+            filled += 1
+    return filled
+
+
 def refresh_country_crosswalk() -> dict:
     """Download both tables, replace pcodeppl_country_crosswalk in one transaction.
     Every OneGMS column is kept; COD adds cod_country_iso3 / cod_country_name / cod_country_iso2."""
@@ -60,9 +80,12 @@ def refresh_country_crosswalk() -> dict:
         with acting_as("sync:country-crosswalk"):
             db.session.execute(db.delete(CountryCrosswalk))
             db.session.add_all(rows)
+            db.session.flush()
+            filled = fill_version_country_names()
             db.session.commit()
     except Exception:
         db.session.rollback()
         raise
     matched = int(m["cod_country_iso3"].notna().sum())
-    return {"crosswalk_rows": len(rows), "crosswalk_matched": matched, "crosswalk_unmatched": len(rows) - matched}
+    return {"crosswalk_rows": len(rows), "crosswalk_matched": matched, "crosswalk_unmatched": len(rows) - matched,
+            "version_names_filled": filled}

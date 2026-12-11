@@ -60,8 +60,8 @@ export default function Bdt2Page() {
     { key: 'fund', label: 'Fund' },
     { key: 'location_path', label: 'BDT2 location', render: (r) => r.location_path.split('||').join(' > ') },
     { key: 'pcode', label: 'BDT2 P-code', render: (r) => <code>{r.pcode}</code> },
-    { key: 'suggested_pcode', label: 'Final suggested OneGMS P-code', render: (r) => r.suggested_pcode ? <code>{r.suggested_pcode}</code> : dash },
-    { key: 'suggested_name', label: 'Final suggested OneGMS name', render: (r) => r.suggested_name || dash },
+    { key: 'suggested_pcode', label: 'Final suggested P-code (COD)', render: (r) => r.suggested_pcode ? <code>{r.suggested_pcode}</code> : dash },
+    { key: 'suggested_name', label: 'Final suggested name (COD)', render: (r) => r.suggested_name || dash },
     { key: 'ic_severity', label: 'HPC HNRP IC severity', align: 'right', render: (r) => r.ic_severity ? <b>{r.ic_severity}</b> : dash },
     {
       key: 'match_label', label: 'Match result and reason',
@@ -93,7 +93,7 @@ export default function Bdt2Page() {
           <b>How a BDT2 row gets its IC severity</b> (exact P-code only, no fuzzy matching)
           <ol>
             <li><b>BDT2 fund + P-code</b> → the OneGMS location with the same pooled fund and OneGMS P-code in run {runLabel(match.run_id)}.</li>
-            <li>That location's <b>Final suggested OneGMS P-code</b>, when its COD change is one of:
+            <li>That location's <b>Final suggested P-code (COD)</b>, when its COD change is one of:
               <div className="class-options">
                 {match.all_classes.map((cls) => (
                   <label key={cls}>
@@ -112,7 +112,7 @@ export default function Bdt2Page() {
       {steps && (
         <div className="stats">
           <Stat label="1. BDT2 locations" value={num(steps.rows)} sub={params.fund ? 'selected fund' : 'all funds'} />
-          <Stat label="2. With Final suggested OneGMS P-code" value={num(steps.with_suggested)} sub={pct(steps.with_suggested)} />
+          <Stat label="2. With Final suggested P-code (COD)" value={num(steps.with_suggested)} sub={pct(steps.with_suggested)} />
           <Stat label="3. With HPC HNRP IC severity" value={num(steps.with_ic)} sub={pct(steps.with_ic)} />
           <Stat label="Matched, but names differ" value={num(steps.name_check)}
             sub={<button className="link" onClick={() => set({ name_check: params.name_check ? '' : '1', result: '' })}>{params.name_check ? 'Show all rows' : 'Show these rows'}</button>} />

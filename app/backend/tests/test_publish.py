@@ -1,6 +1,9 @@
 """The pipeline path: RunRecorder writes a run straight from DataFrames (no CSV files), in one transaction."""
 from __future__ import annotations
 
+import csv
+import io
+
 import pandas as pd
 import pytest
 from flask_migrate import upgrade
@@ -8,7 +11,7 @@ from flask_migrate import upgrade
 from cod_app import create_app
 from cod_app.extensions import db
 from cod_app.modules.hpc.models import HpcSeverity
-from cod_app.modules.locations.models import LocationResult, OnegmsLocation
+from cod_app.modules.locations.models import Location, LocationResult, OnegmsLocation
 from cod_app.modules.runs.ingest import RunFrames
 from cod_app.modules.runs.models import Run, RunStep, TemplateVersion
 from cod_app.modules.runs.publish import RunRecorder
@@ -69,8 +72,9 @@ def test_recorder_writes_run_without_files(app, tmp_path):
         sev = db.session.query(HpcSeverity).filter_by(pcode="AF01").one()
         assert (sev.ic_severity, sev.people_in_need, sev.row_key) == (3, 1045018.0, "2026|AF01|HNRP")
 
-    # OneGMS match is a join at query time on the Final suggested OneGMS P-code, limited to COD change classes:
-    # AF30 (unchanged) matches by default, AF0101 only with "split" selected (split unresolved here: no suggestion)
+    # OneGMS match is a join at query time on the Final suggested P-code (COD), limited to COD change classes and to
+    # plan year = allocation year: AF30 2025 (unchanged, Hirat line allocated in 2025) matches by default,
+    # AF0101 only with "split" selected (split unresolved here: no suggestion)
     client = app.test_client()
     hpc = {r["pcode"]: r for r in client.get("/api/hpc").get_json()["items"]}
     assert (hpc["AF30"]["onegms_mapped"], hpc["AF30"]["onegms_new_code"], hpc["AF30"]["onegms_new_name"]) == (
@@ -92,6 +96,31 @@ def test_recorder_writes_run_without_files(app, tmp_path):
     detail = client.get(f"/api/locations/{locs['Hirat']['id']}").get_json()["hpc"]
     assert detail["code"] == "AF30" and [(r["plan_year"], r["ic_severity"]) for r in detail["rows"]] == [(2025, 2)]
     assert client.get(f"/api/locations/{locs['Gulran']['id']}").get_json()["hpc"]["rows"] == []
+
+    # API for other systems: matched rows by default, each with its OneGMS locations
+    api = client.get("/api/hpc/v1/matches").get_json()
+    assert (api["run_id"], api["total"]) == ("20261208_100000", 1)
+    item = api["items"][0]
+    assert (item["pcode"], item["ic_severity"], item["matched"]) == ("AF30", 2, True)
+    assert [(x["location_name"], x["cod_change"]) for x in item["matched_locations"]] == [("Hirat", "unchanged")]
+    unmatched = client.get("/api/hpc/v1/matches?matched=0").get_json()["items"]
+    assert [(r["pcode"], r["matched_locations"]) for r in unmatched] == [("AF01", []), ("AF0101", [])]
+    assert client.get("/api/hpc/v1/matches?matched=all&page_size=2").get_json()["total"] == 3
+    assert client.get("/api/hpc/v1/matches?year=2026").get_json()["total"] == 0
+    assert client.get("/api/hpc/v1/matches?year=abc").status_code == 400
+    res = client.get("/api/hpc/v1/matches?$format=csv&matched=all&page_size=1")
+    assert res.status_code == 200 and res.mimetype == "text/csv"
+    lines = list(csv.DictReader(io.StringIO(res.data.decode("utf-8-sig"))))
+    assert [(x["pcode"], x["matched"], x["onegms_suggested_pcode"], x["onegms_suggested_name"]) for x in lines] == [
+        ("AF01", "False", "", ""), ("AF0101", "False", "", ""), ("AF30", "True", "AF30", "Hirat")]
+    original = item["matched_locations"][0]
+    assert (lines[2]["onegms_pcode"], lines[2]["onegms_name"]) == (original["onegms_pcode"] or "", "Hirat")
+    assert (lines[0]["onegms_pcode"], lines[0]["onegms_name"]) == ("", "")
+    assert client.get("/api/hpc/v1/matches?$format=xml").status_code == 400
+    app.config["HPC_API_KEY"] = "secret"
+    assert client.get("/api/hpc/v1/matches").status_code == 401
+    assert client.get("/api/hpc/v1/matches", headers={"X-API-Key": "secret"}).status_code == 200
+    app.config["HPC_API_KEY"] = ""
 
     templates = app.test_client().get("/api/runs/template-versions").get_json()
     assert templates["total"] == 1 and templates["summary"]["templates"] == 1
@@ -121,6 +150,42 @@ def test_recorder_writes_run_without_files(app, tmp_path):
     assert synced.status_code == 200 and synced.get_json()["changed"] == 1
     refreshed = app.test_client().get("/api/hpc").get_json()
     assert refreshed["items"][0]["ic_severity"] == 2
+
+
+def test_hpc_row_matches_the_locations_of_every_template_of_the_year(app, tmp_path):
+    """Sudan 2026: the same area under template 2020 (old code) and 2026 -> one HPC row, both locations."""
+    rec = RunRecorder(app)
+    run_id = "20261208_100000"
+    folder = make_run(tmp_path / "src", run_id, split_resolved=False)
+    rec.save(manifest(run_id), tmp_path)
+    rec.publish(manifest(run_id), tmp_path, frames_from(folder))
+    m = manifest(run_id, "ok")
+    rec.save(m, tmp_path)
+    with app.app_context():
+        line = db.session.query(OnegmsLocation).filter_by(allocation_year=2025).first()
+        old_pcode = db.session.get(Location, line.location_id).location_pcode or ""
+        res = db.session.query(LocationResult).filter_by(run_id=run_id, location_id=line.location_id).one()
+        new = Location(key_hash="new", pooled_fund_id=line.pooled_fund_id, location_name="Hirat",
+                       location_pcode="AF30-NEW", location_mapped_code="2099")
+        db.session.add(new)
+        db.session.flush()
+        db.session.add(LocationResult(run_id=run_id, location_id=new.id, suggested_pcode="AF30", suggested_name="Hirat",
+                                      relationship_class=res.relationship_class, result_hash="x"))
+        db.session.add(OnegmsLocation(line_key="new", location_id=new.id, pooled_fund_id=line.pooled_fund_id,
+                                      allocation_year=2025, location_mapped_code="2099", row_hash="x",
+                                      change_type="added", valid_from_run_id=run_id))
+        db.session.commit()
+    item = app.test_client().get("/api/hpc/v1/matches?pcode=AF30").get_json()["items"][0]
+    old_template = item["matched_locations"][0]["template"]
+    assert [(x["template"], x["onegms_pcode"] or "") for x in item["matched_locations"]] == [
+        (old_template, old_pcode), ("2099", "AF30-NEW")]
+    res = app.test_client().get("/api/hpc/v1/matches?pcode=AF30&$format=csv")
+    line, = csv.DictReader(io.StringIO(res.data.decode("utf-8-sig")))
+    assert (line["onegms_template"], line["onegms_pcode"], line["onegms_name"], line["onegms_suggested_pcode"]) == (
+        f"{old_template}#2099", f"{old_pcode}#AF30-NEW", "Hirat#Hirat", "AF30")
+
+    # the Locations page shows the HPC rows at both
+    assert app.test_client().get("/api/locations?hpc=1").get_json()["total"] == 2
 
 
 def test_failed_publish_leaves_no_partial_run(app, tmp_path):

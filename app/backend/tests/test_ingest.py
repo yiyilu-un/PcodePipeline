@@ -21,7 +21,7 @@ DIST_COLS = ["PooledFundId", "PooledFundName", "ISO3", "LocationMappedCode", "Lo
 MAPPED_COLS = ["OneGMS_AdminLevel", "OneGMS_PCode", "OneGMS_PCode_Upgraded", "OneGMS_locationName", "PooledFundId",
                "PooledFundName", "CHFProjectCode", "LocationMappedCode", "Location1Longitude", "Location1Latitude",
                "Location2Longitude", "Location2Latitude", "BudgetAmount", "COD_ManualReview",
-               "LocationBeneficiaryId", "ClusterId", "ClusterName"]
+               "LocationBeneficiaryId", "ClusterId", "ClusterName", "AllocationYear", "Location1Name", "Location1PCode"]
 
 
 def _write(path: Path, cols, rows):
@@ -59,18 +59,21 @@ def make_run(root: Path, run_id: str, split_resolved: bool, drop_line: bool = Fa
          "b_in_a": "0.9|0.8", "similarity": "0.5|0.3", **split},
     ]
     _write(d / "curated" / "onegms_distinct_locations.csv", DIST_COLS, dist)
+    # Gulran lines also carry their admin1 (Hirat): Hirat's allocation years include theirs
+    hirat_level = {"Location1Name": "Hirat", "Location1PCode": "30", "Location1Longitude": "62.2",
+                   "Location1Latitude": "34.3"}
     lines = [
         {"OneGMS_AdminLevel": "2", "OneGMS_PCode": "3008", "OneGMS_locationName": "Gulran", "PooledFundId": "23",
          "LocationMappedCode": "2017", "Location2Longitude": "61.7000000000", "Location2Latitude": "34.90",
          "BudgetAmount": "1000.50", "COD_ManualReview": dist[1]["COD_ManualReview"],
-         "LocationBeneficiaryId": "1", "ClusterId": "3"},
+         "LocationBeneficiaryId": "1", "ClusterId": "3", "AllocationYear": "2026", **hirat_level},
         {"OneGMS_AdminLevel": "2", "OneGMS_PCode": "3008", "OneGMS_locationName": "Gulran", "PooledFundId": "23",
          "LocationMappedCode": "2017", "Location2Longitude": "61.7", "Location2Latitude": "34.9",
          "BudgetAmount": "500", "COD_ManualReview": dist[1]["COD_ManualReview"],
-         "LocationBeneficiaryId": "2", "ClusterId": "3"},
+         "LocationBeneficiaryId": "2", "ClusterId": "3", "AllocationYear": "2026", **hirat_level},
         {"OneGMS_AdminLevel": "1", "OneGMS_PCode": "30", "OneGMS_locationName": "Hirat", "PooledFundId": "23",
          "LocationMappedCode": "2017", "Location1Longitude": "62.2", "Location1Latitude": "34.3",
-         "BudgetAmount": budget, "LocationBeneficiaryId": "3", "ClusterId": "3"},
+         "BudgetAmount": budget, "LocationBeneficiaryId": "3", "ClusterId": "3", "AllocationYear": "2025"},
     ]
     if drop_line:
         lines = lines[1:]
@@ -144,6 +147,8 @@ def test_ingest_two_runs_and_api(app, tmp_path):
     assert gul.parent_pcode_upgraded == "AF30"
     hirat = db.session.query(Location).filter_by(location_pcode="30").one()
     assert hirat.parent_pcode is None and hirat.parent_name is None
+    # AllocationYear of the location's lines
+    assert (gul_loc.allocation_year, hirat.allocation_year) == ("2026", "2025|2026")
     ingest_run(r1, replace=True)   # an older run loaded again does not overwrite the newer parent
     db.session.expire_all()
     assert db.session.get(Location, gul.location_id).parent_name == "Herat"

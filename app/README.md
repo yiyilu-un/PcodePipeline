@@ -43,6 +43,20 @@ The pipeline venv also needs the database packages, because it imports `app/back
 
 The pipeline stops before downloading anything if the database cannot be reached or is not migrated.
 
+## COD P-code master table
+
+`pcodeppl_cod_pcode_master` holds every COD unit of every version: the latest from HDX (`cod-ab-<iso3>` XLSX, new P-codes such as `AFG.001.001`) and the older versions from source.coop (old P-codes such as `AF0101`).
+
+```powershell
+.\.venv\Scripts\flask --app app cod sync-pcode-master                  # every country
+.\.venv\Scripts\flask --app app cod sync-pcode-master --iso3 AFG       # one country (repeatable)
+.\.venv\Scripts\flask --app app cod sync-pcode-master --latest-only    # skip the history
+```
+
+- `pcode_format`: `ISO3` (new) or `LEGACY` (old). `is_latest_version = 1` marks the current version.
+- In `ISO3` rows `srcid` holds the old P-code, so `WHERE iso3 = 'AFG' AND (pcode = 'AF0101' OR srcid = 'AF0101')` returns every version. This does not hold in every country: in 24 of the 114 with history (checked 2026-12-10), more than 5% of the old P-codes are not in `srcid`, among them PAK, EGY, KHM, VNM, POL and DZA. There `srcid` is empty, a local number or a differently padded code.
+- `latitude` and `longitude` are not loaded yet.
+
 ## Old run folders (CSV)
 
 Runs made before the pipeline wrote to the database are loaded from their CSV files:
@@ -70,9 +84,13 @@ cd app\frontend; npm install; npm run dev
 
 After `npm run build`, Flask also serves the built UI at http://127.0.0.1:8200.
 
+## API for other systems
+
+`GET /api/hpc/v1/matches` returns HPC severity rows with the OneGMS locations they match: [HPC severity matches API](docs/hpc-matches-api.md). Set `HPC_API_KEY` in `.env` to require a key. The other `/api` endpoints have no authentication, so do not expose them along with this one.
+
 ## BDT2 severity page
 
-`/bdt2` fills HPC IC severity into the BDT2 beneficiary-by-location data. The CSV is downloaded from the public BDT2 API (`BDT2_BENEFICIARY_URL`, group `US_Tranche1_2026` by default), kept in memory for 10 minutes and matched on request; nothing is stored. Matching is by exact P-code: BDT2 fund + P-code → OneGMS location of the latest run → its Final suggested OneGMS P-code → HPC row with cluster `HNRP`. The rules are in the project README, [P-code rules](../README.md#p-code-rules). Rows without a severity say why. "Download CSV" returns the BDT2 columns plus the match columns (`backend/cod_app/modules/bdt2/`).
+`/bdt2` fills HPC IC severity into the BDT2 beneficiary-by-location data. The CSV is downloaded from the public BDT2 API (`BDT2_BENEFICIARY_URL`, group `US_Tranche1_2026` by default), kept in memory for 10 minutes and matched on request; nothing is stored. Matching is by exact P-code: BDT2 fund + P-code → OneGMS location of the latest run → its Final suggested P-code (COD) → HPC row with cluster `HNRP` whose plan year is an allocation year of the location's OneGMS lines (the newest such year). The rules are in the project README, [P-code rules](../README.md#p-code-rules). Rows without a severity say why. "Download CSV" returns the BDT2 columns plus the match columns (`backend/cod_app/modules/bdt2/`).
 
 ## Tests
 
@@ -99,7 +117,7 @@ A future master table goes into the group of its source. The Alembic version tab
 | `pcodeppl_cod_versions` | **Master.** COD version per country (HDX), with the run in which it was first seen and the run in which its status changed |
 | `pcodeppl_cod_pcodes` | **Master.** P-code per country × version × level. Each version is loaded once; the parent P-code comes from HDX `global_pcodes`. |
 | `pcodeppl_cod_change_builds`, `pcodeppl_cod_changes` | **Master.** change-table folder and its rows (old version → latest), each loaded once |
-| `pcodeppl_hpc_severities` | **Master.** HPC / JIAF severity per plan year × P-code × cluster (`hpc.csv`), versioned over runs (SCD2). The match to OneGMS locations is not stored: it is a join at query time (HPC `Pcode` = the Final suggested OneGMS P-code of a location in the run whose COD change is one of the chosen classes, default merge / modified / unchanged / same_as_latest; `backend/cod_app/modules/hpc/matching.py`) |
+| `pcodeppl_hpc_severities` | **Master.** HPC / JIAF severity per plan year × P-code × cluster (`hpc.csv`), versioned over runs (SCD2). The match to OneGMS locations is not stored: it is a join at query time (HPC `Pcode` = the Final suggested P-code (COD) of a location in the run whose COD change is one of the chosen classes, default merge / modified / unchanged / same_as_latest, and the location has OneGMS lines whose allocation year = HPC `plan_year`, whatever the template; `backend/cod_app/modules/hpc/matching.py`) |
 | `pcodeppl_runs` | run (`id` = run folder name), with the manifest, parameters, sources, status and counts |
 | `pcodeppl_run_steps` | step in the manifest |
 | `pcodeppl_run_template_versions` | template (fund × LocationMappedCode × allocation year) × run: the COD version the template was matched to (step 5) |

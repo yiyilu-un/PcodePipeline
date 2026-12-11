@@ -8,7 +8,7 @@ from ...common.pagination import paginate
 from ...common.errors import ApiError
 from ...extensions import db
 from . import bp
-from .matching import DEFAULT_CLASSES, class_of, parse_classes, results_for_code, suggested_name_for_code
+from .matching import DEFAULT_CLASSES, class_of, matched_codes, on_hpc_row, parse_classes
 from .models import HpcSeverity
 from .sync import sync_hpc_reference
 
@@ -33,11 +33,12 @@ def list_hpc():
     from ..runs.service import latest_run_id
     run_id = latest_run_id()
     classes = parse_classes(args.get("classes"))
-    if run_id:
-        any_match = results_for_code(run_id, H.pcode, classes).exists()
+    matches = matched_codes(run_id, classes) if run_id else None
+    if matches is not None:
+        any_match = matches.c.pcode.is_not(None)
         onegms_mapped = case((any_match, 1), else_=0)
         onegms_new_code = case((any_match, H.pcode), else_=null())
-        onegms_new_name = suggested_name_for_code(run_id, H.pcode, classes)
+        onegms_new_name = matches.c.name
     else:
         any_match = false()
         onegms_mapped, onegms_new_code, onegms_new_name = literal(0), null(), null()
@@ -71,7 +72,10 @@ def list_hpc():
         "onegms_mapped": onegms_mapped, "onegms_new_code": onegms_new_code,
         "onegms_new_name": onegms_new_name,
     }
-    stmt = select(H.id.label("id"), *[column.label(key) for key, column in columns.items()]).where(*conditions)
+    stmt = select(H.id.label("id"), *[column.label(key) for key, column in columns.items()]).select_from(H)
+    if matches is not None:
+        stmt = stmt.outerjoin(matches, on_hpc_row(matches))
+    stmt = stmt.where(*conditions)
     out = paginate(db.session, stmt, columns, default_sort="plan_year", default_size=25)
 
     out["filters"] = {

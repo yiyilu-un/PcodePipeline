@@ -44,6 +44,39 @@ class CodPcode(db.Model):
     first_seen_run_id = Column(Unicode(32))
 
 
+class CodPcodeMaster(TimestampMixin, db.Model):
+    """Every COD unit of every version, old and new P-code format in one table (pcode_master.sync_pcode_master).
+    One snapshot = iso3 x pcode_format x version x valid_on; exactly one snapshot per country is the latest.
+    pcode is stored as published in that version. In the ISO3 format (AFG.001.001) srcid holds the publisher's
+    source id, usually the old P-code (AF0101); old and new rows join on LEGACY.pcode = ISO3.srcid."""
+    __tablename__ = "pcodeppl_cod_pcode_master"
+    __table_args__ = (
+        UniqueConstraint("iso3", "pcode_format", "version", "valid_on", "level", "pcode",
+                         name="UQ_pcodeppl_cod_pcode_master_unit"),
+        Index("IX_pcodeppl_cod_pcode_master_pcode", "pcode"),
+        Index("IX_pcodeppl_cod_pcode_master_srcid", "srcid"),
+        Index("IX_pcodeppl_cod_pcode_master_latest", "iso3", "is_latest_version"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    iso3 = Column(Unicode(3), nullable=False)
+    country_name = Column(Unicode(200))          # pcodeppl_country_crosswalk.cod_country_name
+    pf_fund_id = Column(Integer)                 # the pooled fund OneGMS locations use (pcode_master.pick_fund_ids)
+    level = Column(Integer, nullable=False)
+    pcode = Column(Unicode(100), nullable=False)
+    name = Column(Unicode(400))
+    parent_pcode = Column(Unicode(100))
+    srcid = Column(Unicode(100))                 # HDX only; NULL in the source.coop history
+    pcode_format = Column(Unicode(10), nullable=False)   # LEGACY (AF0101) | ISO3 (AFG.001.001)
+    version = Column(Unicode(10), nullable=False)        # as published: v01.. (history), 1.. (new HDX format)
+    valid_on = Column(Unicode(10))
+    valid_to = Column(Unicode(10))
+    is_latest_version = Column(Boolean, nullable=False, default=False)
+    source = Column(Unicode(20), nullable=False)         # HDX | SOURCECOOP
+    latitude = Column(Float)                             # not loaded yet
+    longitude = Column(Float)                            # not loaded yet
+
+
 class CodChangeBuild(db.Model):
     """One change-table folder (output/cod_change_<ts> or <run>/cod_change)."""
     __tablename__ = "pcodeppl_cod_change_builds"

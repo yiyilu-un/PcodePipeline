@@ -170,6 +170,32 @@ def line_stats(keys: pd.DataFrame) -> pd.DataFrame:
                                                  budget_amount=("budget", "sum")).reset_index()
 
 
+def join_years(years) -> str:
+    """AllocationYear values: '2024|2025'."""
+    return "|".join(sorted({str(y).strip() for y in years if str(y).strip()}, key=lambda y: (len(y), y)))
+
+
+def location_years(levels: pd.DataFrame, keys: pd.DataFrame) -> pd.DataFrame:
+    """AllocationYear per location identity, from every level of every OneGMS line (as
+    extract_onegms_distinct_locations lists every filled level: Location<i>Name/Longitude/Latitude/PCode), plus each
+    line's finest level (keys, from line_keys). Columns key_hash, allocation_year."""
+    if "AllocationYear" not in levels:
+        return pd.DataFrame(columns=["key_hash", "allocation_year"])
+    year = levels["AllocationYear"].str.strip()
+    s = lambda c: levels[c].str.strip() if c in levels else pd.Series("", index=levels.index)  # noqa: E731
+    parts = [keys[KEY].assign(year=year)]
+    for i in range(1, 7):
+        part = pd.DataFrame({"PooledFundId": s("PooledFundId"), "LocationMappedCode": s("LocationMappedCode"),
+                             "LocationName": s(f"Location{i}Name"), "LocationLongitude": s(f"Location{i}Longitude"),
+                             "LocationLatitude": s(f"Location{i}Latitude"), "LocationPCode": s(f"Location{i}PCode"),
+                             "adminLevel": str(i), "year": year})
+        parts.append(part[(part["LocationName"] != "") | (part["LocationPCode"] != "")])
+    k = pd.concat(parts, ignore_index=True)
+    k = k[k["year"] != ""].drop_duplicates()
+    k["key_hash"] = [key_hash(v) for v in k[KEY].itertuples(index=False, name=None)]
+    return k.groupby("key_hash", sort=False)["year"].agg(join_years).rename("allocation_year").reset_index()
+
+
 def suggestion(r: dict, cands: list[dict]) -> tuple[str, str]:
     """The single latest P-code the pipeline proposes: the split resolved by map point, else the only candidate."""
     if r.get("COD_SplitPCode"):
@@ -285,6 +311,19 @@ def _refresh_parents(seen: pd.DataFrame, run_id: str) -> None:
         db.session.execute(update(Location), chunk)
 
 
+def _refresh_years(seen: pd.DataFrame, run_id: str) -> None:
+    """Locations seen again: take this run's allocation years, unless a newer run already saw the location."""
+    stored = {i: (y, last) for i, y, last in db.session.execute(
+        select(Location.id, Location.allocation_year, Location.last_seen_run_id))}
+    rows = []
+    for loc_id, years in zip(seen["location_id"], seen["allocation_year"]):
+        old, last = stored[int(loc_id)]
+        if (last is None or last <= run_id) and old != (years[:200] or None):
+            rows.append({"id": int(loc_id), "allocation_year": years[:200] or None})
+    for chunk in _chunks(rows):
+        db.session.execute(update(Location), chunk)
+
+
 def load_results(run: Run, f: RunFrames, kept_masters: dict | None = None) -> dict:
     """Write what one run produced: location identities, results + candidates, template versions, COD reference,
     SCD2 master tables (OneGMS lines, HPC), the diff against the previous run. Does not commit."""
@@ -310,10 +349,12 @@ def load_results(run: Run, f: RunFrames, kept_masters: dict | None = None) -> di
         raise ValueError("distinct table is not unique on KEY")
     if keys is not None:
         dist = dist.merge(line_stats(keys), on="key_hash", how="left")
+        dist = dist.merge(location_years(levels, keys), on="key_hash", how="left")
     else:
-        dist["line_count"], dist["budget_amount"] = 0, 0.0
+        dist["line_count"], dist["budget_amount"], dist["allocation_year"] = 0, 0.0, ""
     dist["line_count"] = dist["line_count"].fillna(0).astype(int)
     dist["budget_amount"] = dist["budget_amount"].fillna(0.0).round(2)
+    dist["allocation_year"] = dist["allocation_year"].fillna("")
 
     run.n_lines = len(levels) if levels is not None else None
     run.n_locations = len(dist)
@@ -332,6 +373,7 @@ def load_results(run: Run, f: RunFrames, kept_masters: dict | None = None) -> di
         "location_name": r["LocationName"], "longitude": r["LocationLongitude"], "latitude": r["LocationLatitude"],
         "location_pcode": r["LocationPCode"], "admin_level": _int(r["adminLevel"]),
         "parent_pcode": r["ParentPCode"] or None, "parent_name": r["ParentName"] or None,
+        "allocation_year": r["allocation_year"][:200] or None,
         "first_seen_run_id": run_id, "last_seen_run_id": run_id,
     } for r in new.to_dict("records")]
     for chunk in _chunks(new_rows):
@@ -340,6 +382,8 @@ def load_results(run: Run, f: RunFrames, kept_masters: dict | None = None) -> di
         known = dict(session.execute(select(Location.key_hash, Location.id)).all())
     dist["location_id"] = dist["key_hash"].map(known)
     _refresh_parents(dist[~dist["key_hash"].isin(new["key_hash"])], run_id)
+    if keys is not None:
+        _refresh_years(dist[~dist["key_hash"].isin(new["key_hash"])], run_id)
     seen_ids = [int(x) for x in dist.loc[~dist["key_hash"].isin(new["key_hash"]), "location_id"]]
     for chunk in _chunks(seen_ids, 1000):
         session.execute(update(Location).where(Location.id.in_(chunk),

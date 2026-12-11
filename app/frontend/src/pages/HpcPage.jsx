@@ -59,8 +59,8 @@ export default function HpcPage() {
     { key: 'disaggregation_location', label: 'Location' },
     { key: 'pcode', label: 'HPC P-code', render: (row) => row.pcode && <code>{row.pcode}</code> },
     { key: 'onegms_mapped', label: 'Matched to OneGMS', render: (row) => <span className={row.onegms_mapped ? 'mapped-yes' : 'mapped-no'}>{row.onegms_mapped ? 'Matched' : 'Not matched'}</span> },
-    { key: 'onegms_new_code', label: 'Final suggested OneGMS P-code', render: (row) => row.onegms_new_code && <code>{row.onegms_new_code}</code> },
-    { key: 'onegms_new_name', label: 'Final suggested OneGMS name' },
+    { key: 'onegms_new_code', label: 'Final suggested P-code (COD)', render: (row) => row.onegms_new_code && <code>{row.onegms_new_code}</code> },
+    { key: 'onegms_new_name', label: 'Final suggested name (COD)' },
     { key: 'adm_level', label: 'Adm', align: 'right' },
     { key: 'severity', label: 'Severity', align: 'right' },
     { key: 'ic_severity', label: 'IC severity', align: 'right' },
@@ -78,8 +78,9 @@ export default function HpcPage() {
       <p className="lead">Current records from <a href="https://pfbi-webjob-contribution-prod-g7b3h4b9ftfahnbk.eastus2-01.azurewebsites.net/download/hpc/hpc.csv">HPC hpc.csv</a>.</p>
       {match && (
         <div className="card match-rule">
-          <b>Match rule:</b> an HPC row is matched when its HPC P-code equals the <b>Final suggested OneGMS P-code</b> of a
-          location in run {match.run_id ? runLabel(match.run_id) : '–'} (Locations page) whose <b>COD change</b> is one of:
+          <b>Match rule:</b> an HPC row is matched when its HPC P-code equals the <b>Final suggested P-code (COD)</b> of a
+          location in run {match.run_id ? runLabel(match.run_id) : '–'} (Locations page) that has OneGMS lines with{' '}
+          <b>allocation year = plan year</b>, and whose <b>COD change</b> is one of:
           <div className="class-options">
             {match.all_classes.map((cls) => (
               <label key={cls}>
@@ -89,7 +90,7 @@ export default function HpcPage() {
             ))}
             {params.classes != null && <button className="link" onClick={() => set({ classes: '' })}>Reset to default</button>}
           </div>
-          <span className="muted small">The Final suggested OneGMS name is filled from the same location.</span>
+          <span className="muted small">The Final suggested name (COD) is filled from the same location.</span>
         </div>
       )}
       <ErrorBox error={sync.error} />

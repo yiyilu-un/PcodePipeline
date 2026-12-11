@@ -30,6 +30,9 @@ class Location(db.Model):
     # rows disagree). Not part of the identity; set from the newest run that saw the location.
     parent_pcode = Column(Unicode(100))
     parent_name = Column(Unicode(400))
+    # AllocationYear of the location's OneGMS lines, |-joined when several (e.g. 2024|2025). Not part of the identity;
+    # set from the newest run that saw the location.
+    allocation_year = Column(Unicode(200))
     first_seen_run_id = Column(Unicode(32))
     last_seen_run_id = Column(Unicode(32))
 

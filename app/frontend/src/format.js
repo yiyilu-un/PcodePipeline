@@ -37,13 +37,13 @@ export const REASON_LABELS = {
 export const reasonLabel = (c) => REASON_LABELS[c] || c
 
 export const FIELD_LABELS = {
-  pcode_upgraded: 'OneGMS upgraded P-code',
-  parent_pcode_upgraded: 'OneGMS upgraded parent P-code',
+  pcode_upgraded: 'OneGMS normalized P-code',
+  parent_pcode_upgraded: 'OneGMS normalized parent P-code',
   source_version: 'COD source version',
   latest_version: 'COD latest version',
   old_pcode: 'P-code in source COD',
   relationship_class: 'COD change class',
-  suggested_pcode: 'Final suggested OneGMS P-code',
+  suggested_pcode: 'Final suggested P-code (COD)',
   split_pcode: 'COD split placed in',
   n_candidates: 'COD candidates',
   needs_review: 'Needs review',

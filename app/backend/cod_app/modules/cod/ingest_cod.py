@@ -12,6 +12,7 @@ from sqlalchemy import insert, select
 
 from ...config import PROJECT_DIR
 from ...extensions import db
+from .country_crosswalk import country_names
 from .models import CodChange, CodChangeBuild, CodPcode, CodVersion
 
 
@@ -53,9 +54,10 @@ def load_versions(df: pd.DataFrame | None, run_id: str) -> dict:
         return {"versions": 0}
     df = df.fillna("").astype(str)
     existing = {(v.iso3, v.version): v for v in db.session.execute(select(CodVersion)).scalars()}
+    names = country_names()
     new, changed = 0, 0
     for r in df.to_dict("records"):
-        vals = {"country_name": r.get("country_name") or None, "status": r.get("status") or None,
+        vals = {"country_name": r.get("country_name") or names.get(r["iso3"].upper()), "status": r.get("status") or None,
                 "admin_levels": r.get("admin_levels") or None, "admin_level_max": _int(r.get("admin_level_max")),
                 "valid_on": r.get("valid_on") or None, "valid_to": r.get("valid_to") or None,
                 "feature_counts": (r.get("feature_counts") or "")[:400] or None,
