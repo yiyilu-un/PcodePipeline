@@ -10,7 +10,7 @@ Scripts that (1) inspect historical COD-AB (Common Operational Datasets – Admi
 |---|---|
 | `scripts/` | Python scripts (`run_pipeline.py` is the entry point) and the virtual environment `scripts/.venv` |
 | `scripts/legacy/` | Older and exploratory scripts, not part of the pipeline |
-| `output/runs/<ts>/` | One folder per pipeline run (raw, staged, curated, manifest) |
+| `output/runs/<ts>/` | Run folders kept with `--keep-files`, `--write-csv` or `--dry-run` (raw, staged, curated, manifest). By default a run works in a temporary folder that is deleted at the end: the database is the only store. |
 | `scripts/.env` | CBPF API credentials (keys `username`, `passward`). Not committed |
 | `data/` | Cached HDX zips (`global_admin_boundaries_matched_historic/latest.gdb.zip`), downloaded by `reference.py` |
 | `output/` | All generated files |
@@ -55,8 +55,8 @@ python scripts\run_pipeline.py --fund MLI86     # one fund
 python scripts\run_pipeline.py --iso3 MLI BFA   # map only these countries in the last step (test)
 python scripts\run_pipeline.py --refresh-pcodes # re-download COD P-codes from source.coop
 python scripts\run_pipeline.py --no-download-pcodes  # never download P-codes from source.coop
-python scripts\run_pipeline.py --only-compare-with-latest 0  # change table (built every run in step 3c, <run>/cod_change/): every older -> every newer version (default 1: every version -> latest)
-python scripts\run_pipeline.py --reuse-change-table  # skip building the change table, use the newest output/cod_change_<ts>/
+python scripts\run_pipeline.py --only-compare-with-latest 0  # change table (step 3c): every older -> every newer version (default 1: every version -> latest)
+python scripts\run_pipeline.py --reuse-change-table  # use the newest output/cod_change_<ts>/ instead of building; its pairs are stored in the database
 python scripts\run_pipeline.py --reuse-change-table output\runs\<ts>\cod_change  # ... or this change table (folder, cod_change_master.csv or .parquet)
 python scripts\run_pipeline.py --dry-run        # compute only: nothing written to the database; the tables below as CSV
 python scripts\run_pipeline.py --write-csv      # database + the tables below as CSV, to look at them
@@ -64,28 +64,30 @@ python scripts\run_pipeline.py --write-csv      # database + the tables below as
 
 **Results go straight into the app database** (`app/backend/.env`; see [app/README.md](app/README.md)). Run status and steps are written as the run goes on, and all results are written in one transaction at the end (step 8). The pipeline venv needs `pip install -r scripts\requirements.txt`.
 
-Each run still has a folder `output/runs/<YYYYMMDD_HHMMSS>/`. It holds the downloads (`raw/`), the change table when step 3c builds one (`cod_change/`) and `manifest.json`. The `staged/` and `curated/` CSV files below are written **only with `--write-csv` or `--dry-run`**; the table each one ends up in is given in brackets.
+Each run works in a folder that holds the downloads (`raw/`), the change table when step 3c builds one (`cod_change/`) and `manifest.json`. By default it is a **temporary folder, deleted at the end** (also when the run fails); with `--keep-files`, `--write-csv` or `--dry-run` it is `output/runs/<YYYYMMDD_HHMMSS>/` and stays. The `staged/` and `curated/` CSV files below are written **only with `--write-csv` or `--dry-run`**; the table each one ends up in is given in brackets.
 
 | Folder | File | Content |
 |---|---|---|
 | `raw/` | `onegms_locations.csv` | CBPF API extract, unchanged |
-| `raw/` | `global_pcodes.csv.gz`, `global_admin_boundaries_metadata_historic.csv`, `hpc.csv` | HDX and HPC downloads, unchanged (HPC → `pcodeppl_hpc_severities`) |
+| `raw/` | `global_pcodes.csv.gz`, `global_admin_boundaries_metadata_historic.csv`, `hpc.csv` | HDX and HPC downloads, unchanged (HPC → `pcodeppl_hpc`) |
 | `staged/` | `cod_versions.csv` | COD versions: valid_on, valid_to (empty valid_to = next version's valid_on), admin levels (→ `pcodeppl_cod_versions`) |
 | `staged/` | `onegms_locations_levels.csv` | (→ `pcodeppl_onegms_locations`) OneGMS + `OneGMS_AdminLevel`, `OneGMS_PCode` (finest level with a P-code), `OneGMS_PCode_Upgraded`, `OneGMS_locationName` (`Location<level>Name` of that same level) in front. Upgraded: see [P-code rules](#p-code-rules) |
-| `staged/` | `cod_pcodes.csv` | P-codes + names per country, version and admin level (used to compare candidate versions and to map to the latest COD) |
+| `staged/` | `cod_pcodes.csv` | P-codes + names per country, version and admin level (used to compare candidate versions and to map to the latest COD; not stored: the database keeps them in `pcodeppl_cod_pcode_master`) |
 | `curated/` | `onegms_distinct_locations.csv` | baseline OneGMS P-codes: one row per distinct PooledFundId × LocationMappedCode × admin level × location (every filled level of a row) (`ISO3`, `LocationName`, `LocationLongitude`, `LocationLatitude`, `LocationPCode`, `adminLevel` = `OneGMS_AdminLevel`, `OneGMS_PCode_Upgraded`, `ParentPCode`, `ParentName`, `OneGMS_ParentPCode_Upgraded`). Step 6 maps THIS table to the latest COD: `COD_SourceVersion` = the template's `final_cod_version`; the change table (`old_version` = `COD_SourceVersion` → latest, same admin level) is searched for `old_code` = `OneGMS_PCode_Upgraded`, then `old_code` = `LocationPCode`; the code found is `COD_OldPCode` and `old_name`, `new_code`, `new_name`, `relationship_class`, `match_method`, `a_in_b`, `b_in_a`, `similarity` are copied from the change table (`|`-joined for several rows, largest `a_in_b` first). Neither code found → the location name is looked up instead ([P-code rules](#p-code-rules), 3). Not found → empty. Source version = latest → identity (`same_as_latest`). Also runnable alone (without COD_*): `python scripts\extract_onegms_distinct_locations.py` |
 | `curated/` | `location_master_year_cod_versions.csv` | per fund × AllocationYear × LocationMappedCode: candidate versions by date, `final_cod_version` (P-codes decide when there are several), `pcode_rows`, `note` |
 | `curated/` | `onegms_cod_mapped.csv` | every OneGMS row with the `COD_*` columns, looked up in `onegms_distinct_locations.csv` on PooledFundId, LocationMappedCode, `OneGMS_AdminLevel`, `OneGMS_PCode`, `OneGMS_locationName` and the finest level's coordinates |
 | `curated/` | `onegms_cod_mapped_JIAF.csv` | the same + `Pcode_JIAF`, `IC_Severity_JIAF`, `Disaggregation_location_JIAF`, `AdmLevel_JIAF` from the HPC file (`raw/hpc.csv`, downloaded each run). Filled when `new_code` is not empty, `relationship_class` is same_as_latest/unchanged/merge/modified, `similarity` is above 0.8 (same_as_latest = 1) and P-code + admin level equal the HPC Pcode + AdmLevel. Also runnable alone: `python scripts\add_jiaf_severity.py` |
 | | `manifest.json` | parameters, sources, git commit, rows and time per step, status (`ok` / `failed`) |
 
-In the database: P-codes → `pcodeppl_cod_pcodes`; distinct locations and their mapping → `pcodeppl_onegms_locations_distinct` + `pcodeppl_run_location_results` / `_candidates`; template versions → `pcodeppl_run_template_versions`. Per-row mapping (`onegms_cod_mapped*.csv`) is not stored separately: it is a line joined to its location's result.
+In the database: P-codes of every version → `pcodeppl_cod_pcode_master`; distinct locations and their mapping → `pcodeppl_onegms_location_master`; template versions → `pcodeppl_run_template_versions`. Per-row mapping (`onegms_cod_mapped*.csv`) is not stored separately: it is a line joined to its location's result.
 
 `output/latest_run.txt` points to the last successful run that wrote CSV files (`--write-csv` / `--dry-run`); `run_pipeline_chained.py` reads that run's files. A failed run shows status `failed` in the database and in `manifest.json`, with the failed step and the error.
 
-Not rebuilt on each run: the change table (Step 1). The pipeline uses the newest `output/cod_change_<ts>/cod_change_master.parquet` (or `output/cod_change/`); its path and date are recorded in the manifest.
+**Legacy COD (step 2).** In December 2026 HDX switched to new P-codes (`AFG.001.001`, version `1`); the old format (`AF0101`, `v01`, `v02`, …) is no longer updated. The pipeline maps OneGMS to the **newest old-format version** of each country and does not download HDX: the old-format version table and the admin levels source.coop lacks were kept in the database once, from the last old-format HDX files (`flask --app app cod freeze-legacy-cod output\runs\20261208_195814\raw` in `app/backend`). source.coop still holds only the old format, its `latest` folder being the newest old version, so the change table compares with it. `--cod-from-run <run_id>` reads the HDX files of an earlier run instead (needed with `--dry-run`).
 
-P-codes per version are taken from the change table (older versions) and `global_pcodes.csv` (latest version), so no P-code download is needed. source.coop is used only where the change table lacks a version/admin level that the HDX version table lists; a country with a file in `output/cod_pcodes_sourcecoop/` uses that file. `--refresh-pcodes` downloads everything again, `--no-download-pcodes` never downloads.
+**Change table (step 3c).** A version pair (country, admin level, two COD versions) is compared by topo-tools once and kept in the database (`pcodeppl_cod_change_pairs` + `pcodeppl_cod_changes`), with the sha256 of the two source.coop files, the thresholds and the topo-tools version. Each run gives the builder the pairs already stored (`--known-pairs`): it computes only pairs with a file it has not seen, e.g. after a new COD version or a republished file, stores them at once (also when the run later fails) and reads its whole change table from the database. Fill the database once from an earlier build with `flask --app app cod import-change-table output\cod_change_<ts>` (in `app/backend`), or run the pipeline once with `--reuse-change-table`.
+
+P-codes per version (step 4) come from the database: the old versions in `pcodeppl_cod_pcode_master` (source.coop), with any version/admin level they lack (source.coop does not have every level HDX `global_pcodes.csv` has, e.g. MMR admin4-5) taken from the change table and `global_pcodes.csv`. A country with no old versions in the database uses the change table and `global_pcodes.csv`; where those lack a version/admin level that the HDX version table lists, the country's old versions are first loaded from source.coop into `pcodeppl_cod_pcode_master`. Nothing is cached on disk. `--refresh-pcodes` loads every country again, `--no-download-pcodes` never downloads.
 
 ### Chained mapping (separate script)
 
@@ -171,7 +173,7 @@ How a OneGMS location gets its P-code in the latest COD. Everything that is not 
 - Codes with letters are copied unchanged (after the marker rule).
 - A code that gets different results from different parents gets its most frequent one.
 
-**2. OneGMS parent** (`ParentPCode`, `ParentName`, `OneGMS_ParentPCode_Upgraded`; app: `pcodeppl_onegms_locations_distinct.parent_pcode` / `parent_name`, `pcodeppl_run_location_results.parent_pcode_upgraded`). The parent is `Location<level-1>PCode` / `Name` of the location's OneGMS rows; when rows disagree, the parent most rows give. The upgraded parent is the upgraded P-code of the parent location itself. Admin1 has no parent.
+**2. OneGMS parent** (`ParentPCode`, `ParentName`, `OneGMS_ParentPCode_Upgraded`; app: `onegms_parent_pcode`, `onegms_parent_location_name` and `onegms_normalized_parent_pcode` of `pcodeppl_onegms_location_master`). The parent is `Location<level-1>PCode` / `Name` of the location's OneGMS rows; when rows disagree, the parent most rows give. The upgraded parent is the upgraded P-code of the parent location itself. Admin1 has no parent.
 
 **3. Source version → latest** (`map_onegms_pcodes_to_latest.map_distinct`). The source version is the template's `final_cod_version`.
 
@@ -183,7 +185,7 @@ How a OneGMS location gets its P-code in the latest COD. Everything that is not 
 
 Example: Sudan admin2 `SU1701` Adila, source v02. `SU1701` is not in COD v02; Adila is `SD05139` in v02; `SD05139` → latest `SD05139` Adila.
 
-**4. Final suggested P-code (COD)** (`suggested_pcode`). The new P-code when there is exactly one candidate, or the split placed by the map point (Step 3 above); otherwise empty.
+**4. Final suggested P-code (COD)** (`cod_new_pcode`). The new P-code when there is exactly one candidate, or the split placed by the map point (Step 3 above); otherwise empty.
 
 **5. HPC match** (app HPC, Locations and BDT2 pages). An HPC row is matched when its `Pcode` equals the Final suggested P-code (COD) and the location's COD change is one of merge, modified, unchanged, same_as_latest (selectable on the HPC and BDT2 pages). Exact P-code only. The BDT2 page adds a step before it: BDT2 fund + P-code → OneGMS location (pooled fund, OneGMS P-code); the IC severity comes from the HPC row of cluster `HNRP`.
 

@@ -1,5 +1,5 @@
 """SCD2 versioning over pipeline runs, shared by the master tables (pcodeppl_onegms_locations,
-pcodeppl_hpc_severities, ...).
+pcodeppl_hpc, ...).
 
 A versioned model has: <key column>, row_hash, change_type (added | changed), valid_from_run_id, valid_to_run_id.
 Current rows: valid_to_run_id IS NULL. As of run R: valid_from_run_id <= R AND (valid_to_run_id IS NULL OR > R).

@@ -1,5 +1,5 @@
 """SCD2 master tables loaded per run: pcodeppl_onegms_locations (every OneGMS line, all columns) and
-pcodeppl_hpc_severities (HPC / JIAF severity). Versioning rules: orm/scd2.py.
+pcodeppl_hpc (HPC / JIAF severity). Versioning rules: orm/scd2.py.
 
 pcodeppl_onegms_locations:
 
@@ -7,7 +7,8 @@ Source: staged/onegms_locations_levels.csv (the CBPF extract + OneGMS_AdminLevel
 _locationName), else curated/onegms_cod_mapped.csv, which has the same columns plus the mapping.
 A line = LocationBeneficiaryId x ClusterId (unique in the extract). Only a --fund run holds part of OneGMS: it can only close lines of its own funds (a --iso3 run still extracts every
 fund). History must be applied in run order: a run older than the newest run already applied is skipped here
-(rebuild with `flask cod rebuild-lines`). The same order rule applies to pcodeppl_hpc_severities.
+(rebuild with `flask cod rebuild-lines`). The same order rule applies to pcodeppl_hpc and pcodeppl_onegms_location_master
+(ingest.load_locations).
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ from sqlalchemy import func, select
 from ...extensions import db
 from ...orm import scd2
 from ..hpc.models import HPC_COLUMNS, HpcSeverity
-from ..locations.models import OnegmsLocation
+from ..locations.models import LocationMaster, OnegmsLocation
 from ..locations.onegms_columns import ONEGMS_COLUMNS
 from .models import Run
 
@@ -55,7 +56,7 @@ def _convert(kind: str, v: str):
     return v[:int(kind[3:])]
 
 
-MASTER_MODELS = [OnegmsLocation, HpcSeverity]
+MASTER_MODELS = [LocationMaster, OnegmsLocation, HpcSeverity]
 
 
 def newest_loaded() -> str | None:
@@ -97,7 +98,6 @@ def load_lines(run: Run, levels: pd.DataFrame, location_ids: pd.Series) -> None:
         funds = sorted({r["pooled_fund_id"] for r in rows if r["pooled_fund_id"] is not None})
         scope = OnegmsLocation.pooled_fund_id.in_(funds)
     run.lines_added, run.lines_changed, run.lines_removed = scd2.merge(OnegmsLocation, "line_key", rows, run.id, scope)
-    run.lines_loaded = True
 
 
 def load_hpc(run: Run, hpc: pd.DataFrame) -> None:

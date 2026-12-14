@@ -5,19 +5,20 @@ import json
 from collections import Counter
 
 from flask import request
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, false, func, or_, select
 
 from ...common.errors import BadRequest, NotFound
 from ...common.pagination import page_args, paginate
 from ...extensions import db
-from ..locations.models import Location, LocationResult
+from ...orm.scd2 import as_of
+from ..locations.models import LocationMaster
 from . import diff as diffmod
-from .models import Run, RunStep, TemplateVersion
+from .models import Run, TemplateVersion
 
 RUN_FIELDS = ["id", "status", "started_at", "finished_at", "git_commit", "is_full", "previous_run_id",
               "n_lines", "n_locations", "n_locations_review", "n_lines_review", "ingested_at", "created_by",
               "diff_added", "diff_removed", "diff_changed", "diff_mapping_changed", "diff_review_resolved",
-              "diff_review_new", "lines_loaded", "lines_added", "lines_changed", "lines_removed", "change_build_id"]
+              "diff_review_new", "lines_loaded", "lines_added", "lines_changed", "lines_removed"]
 
 
 def _iso(v):
@@ -114,9 +115,11 @@ def template_versions() -> dict:
 
 def run_detail(run_id: str) -> dict:
     run = get_run(run_id)
-    steps = db.session.execute(select(RunStep).where(RunStep.run_id == run_id).order_by(RunStep.seq)).scalars().all()
+    steps = json.loads(run.manifest_json or "{}").get("steps", [])
     s = db.session
-    base = select(LocationResult).where(LocationResult.run_id == run_id).subquery()
+    M = LocationMaster
+    # a failed or running run has no locations of its own: as_of would show those of the run before
+    base = select(M).where(as_of(M, run_id) if run.lines_loaded else false()).subquery()
 
     reasons = Counter()
     for text, n in s.execute(select(base.c.review_reasons, func.count()).group_by(base.c.review_reasons)).all():
@@ -129,12 +132,11 @@ def run_detail(run_id: str) -> dict:
     review_lines = case((base.c.needs_review == True, base.c.line_count), else_=0)
     review_budget = case((base.c.needs_review == True, base.c.budget_amount), else_=0)
     funds = s.execute(
-        select(Location.pooled_fund_id, Location.pooled_fund_name, Location.iso3,
+        select(base.c.pooled_fund_id, base.c.pooled_fund_name, base.c.iso3,
                func.count().label("locations"), func.sum(review_flag).label("locations_review"),
                func.sum(base.c.line_count).label("lines"), func.sum(review_lines).label("lines_review"),
                func.sum(base.c.budget_amount).label("budget"), func.sum(review_budget).label("budget_review"))
-        .join(base, base.c.location_id == Location.id)
-        .group_by(Location.pooled_fund_id, Location.pooled_fund_name, Location.iso3)
+        .group_by(base.c.pooled_fund_id, base.c.pooled_fund_name, base.c.iso3)
         .order_by(func.sum(review_budget).desc())
     ).mappings().all()
 
@@ -142,14 +144,16 @@ def run_detail(run_id: str) -> dict:
         **run_dict(run),
         "python_version": run.python_version, "run_dir": run.run_dir,
         "params": json.loads(run.params_json or "{}"), "sources": json.loads(run.sources_json or "{}"),
-        "steps": [{"seq": st.seq, "step": st.step, "status": st.status, "rows": st.rows, "seconds": st.seconds,
-                   "details": json.loads(st.details_json or "{}")} for st in steps],
+        "steps": [{"seq": i, "step": str(st.get("step", "")), "status": st.get("status"), "rows": st.get("rows"),
+                   "seconds": st.get("seconds"),
+                   "details": {k: v for k, v in st.items() if k not in ("step", "status", "rows", "seconds")}}
+                  for i, st in enumerate(steps)],
         "reasons": [{"code": c, "locations": n} for c, n in reasons.most_common()],
         "relationships": [{"relationship_class": r or "(none)", "locations": n} for r, n in rel],
         "funds": [{k: (float(v) if k.startswith("budget") and v is not None else v) for k, v in f.items()}
                   for f in funds],
         "cod_updates": cod_updates(run),
-        "change_build": change_build(run),
+        "change_table": change_table(run, steps),
     }
 
 
@@ -168,24 +172,28 @@ def cod_updates(run: Run) -> list[dict]:
             for v in rows]
 
 
-def change_build(run: Run) -> dict | None:
-    from ..cod.models import CodChangeBuild
-    if not run.change_build_id:
+def change_table(run: Run, steps: list[dict]) -> dict | None:
+    """What step 3c recorded about the change table, and the stored pairs the run used."""
+    from ..cod.models import CodChangePair as P
+    step = next((st for st in steps if str(st.get("step", "")).startswith("3c")), None)
+    used = db.session.execute(select(func.count(), func.coalesce(func.sum(P.n_rows), 0)).where(
+        (P.first_used_run_id == run.id) | (P.last_used_run_id == run.id))).one()
+    if step is None and not used[0]:
         return None
-    b = db.session.get(CodChangeBuild, run.change_build_id)
-    return {"id": b.id, "path": b.path, "finished_at": _iso(b.finished_at), "tau_match": b.tau_match,
-            "tau_same": b.tau_same, "topo_tools_version": b.topo_tools_version, "n_rows": b.n_rows}
+    keep = ("built", "pairs_planned", "pairs_computed", "pairs_from_database", "rows", "tau_match", "tau_same",
+            "topo_tools_version", "runlog_status")
+    return {**{k: step[k] for k in keep if step and k in step}, "pairs_stored": used[0], "rows_stored": int(used[1])}
 
 
 # ---------------------------------------------------------------- diff
 
-LOC_FIELDS = ["pooled_fund_id", "pooled_fund_name", "iso3", "location_mapped_code", "admin_level", "location_name",
-              "location_pcode"]
+LOC_FIELDS = ["pooled_fund_id", "pooled_fund_name", "iso3", "location_mapped_code", "admin_level", "onegms_location_name",
+              "onegms_pcode"]
 
 
 def run_diff(run_id: str) -> dict:
     """Diff of run_id against ?against= (default: its previous run). Filters: change_type, category, field,
-    fund, q. Stored rows are used for the previous run; any other pair is computed now."""
+    fund, q."""
     b = get_run(run_id)
     a_id = request.args.get("against") or b.previous_run_id
     if not a_id:
@@ -194,14 +202,15 @@ def run_diff(run_id: str) -> dict:
     if a.id == b.id:
         raise BadRequest("compare two different runs")
     older, newer = (a, b) if a.id < b.id else (b, a)
-    stored = newer.id == b.id and older.id == b.previous_run_id and b.diff_added is not None
-    rows = diffmod.stored_diff(b) if stored else diffmod.compute_diff(older.id, newer.id)
+    rows = diffmod.compute_diff(older.id, newer.id)
 
     locs = {}
     ids = [r["location_id"] for r in rows]
     for i in range(0, len(ids), 1000):
-        for loc in db.session.execute(select(Location).where(Location.id.in_(ids[i:i + 1000]))).scalars():
-            locs[loc.id] = {f: getattr(loc, f) for f in LOC_FIELDS}
+        # newest version last, so it wins
+        for loc in db.session.execute(select(LocationMaster).where(LocationMaster.location_id.in_(ids[i:i + 1000]))
+                                      .order_by(LocationMaster.id)).scalars():
+            locs[loc.location_id] = {f: getattr(loc, f) for f in LOC_FIELDS}
     fund_of = {k: (v["pooled_fund_id"], v["pooled_fund_name"], v["iso3"]) for k, v in locs.items()}
     summary = diffmod.summarize(rows)
     funds = diffmod.by_fund(rows, fund_of)
@@ -221,12 +230,12 @@ def run_diff(run_id: str) -> dict:
         rows = [r for r in rows if str(locs[r["location_id"]]["pooled_fund_id"]) == args["fund"]]
     if args.get("q"):
         q = args["q"].lower()
-        rows = [r for r in rows if q in (locs[r["location_id"]]["location_name"] or "").lower()
-                or q in (locs[r["location_id"]]["location_pcode"] or "").lower()]
+        rows = [r for r in rows if q in (locs[r["location_id"]]["onegms_location_name"] or "").lower()
+                or q in (locs[r["location_id"]]["onegms_pcode"] or "").lower()]
     order = {"added": 1, "removed": 2, "changed": 0}
     rows.sort(key=lambda r: (order[r["change_type"]], locs[r["location_id"]]["pooled_fund_name"] or "",
-                             locs[r["location_id"]]["location_name"] or ""))
+                             locs[r["location_id"]]["onegms_location_name"] or ""))
     page, size = page_args(50)
     items = [{**r, **locs[r["location_id"]], "id": r["location_id"]} for r in rows[(page - 1) * size: page * size]]
-    return {"a": run_dict(older), "b": run_dict(newer), "stored": stored, "summary": summary, "funds": funds,
+    return {"a": run_dict(older), "b": run_dict(newer), "summary": summary, "funds": funds,
             "items": items, "total": len(rows), "page": page, "page_size": size}

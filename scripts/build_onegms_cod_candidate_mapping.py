@@ -45,7 +45,7 @@ Final version (columns final_cod_version, pcode_rows, note)
     pcode_rows          OneGMS rows of the template that have a P-code (OneGMS_PCode not empty)
     final_cod_version   one candidate: that candidate. Several candidates: the P-codes decide. Each row's
                         (OneGMS_AdminLevel, OneGMS_PCode) is looked up in every candidate version (all admin
-                        levels, source.coop, cached in output/cod_pcodes_sourcecoop/); the version with the most
+                        levels: the database in the pipeline, else source.coop); the version with the most
                         matched rows is final. A tie (identical P-codes) takes the newest tied version.
     note                how the final version was chosen: matched rows per version and admin level, the
                         conclusion, and a WARNING when even the final version matches < 50% of the rows.
@@ -79,8 +79,7 @@ import build_cod_versions_hdx as hdx  # COD version table built from the HDX fil
 BASE_DIR = Path(__file__).resolve().parent.parent
 OUT_DIR = BASE_DIR / "output"
 ENV_FILE = Path(__file__).resolve().parent / ".env"
-PCODE_CACHE = OUT_DIR / "cod_pcodes_sourcecoop"
-PCODE_CACHE_ONLY = False  # True: never download P-codes; a country without a cache file has none
+NO_PCODE_DOWNLOAD = False  # True: never download P-codes from source.coop; a gap stays a gap
 LOW_MATCH_PCT = 50.0  # note a warning when the chosen version matches fewer rows than this
 
 API_URL = "https://cbpfapi.unocha.org/vo3/odata/GlobalGenericDataExtractSecure"
@@ -346,13 +345,11 @@ def version_intervals(cod_iso: pd.DataFrame) -> tuple[dict[str, tuple[date, date
 # COD P-codes per version (source.coop) and the P-code comparison of candidate versions
 # ------------------------------------------------------------------
 
-def load_cod_pcodes(iso3: str, refresh: bool) -> pd.DataFrame:
-    """version, level, pcode, names ('|' joined, all name columns) for every vNN folder on source.coop.
-    Cached in output/cod_pcodes_sourcecoop/<iso3>.csv; refresh=True downloads again."""
-    cache = PCODE_CACHE / f"{iso3.lower()}.csv"
-    if cache.exists() and not refresh:
-        return pd.read_csv(cache, dtype=str, keep_default_na=False)
-    if PCODE_CACHE_ONLY:
+def load_cod_pcodes(iso3: str, refresh: bool = False) -> pd.DataFrame:
+    """version, level, pcode, names ('|' joined, all name columns) for every vNN folder on source.coop, downloaded
+    into memory (nothing is cached on disk: the pipeline keeps these in pcodeppl_cod_pcode_master). refresh is kept
+    for the callers and has no effect."""
+    if NO_PCODE_DOWNLOAD:
         return pd.DataFrame(columns=["version", "level", "pcode", "names"])
     low = iso3.lower()
     pat = re.compile(rf"^cod-ab/matched/{low}/(v\d+)/{low}_admin(\d+)/{low}_admin\2\.parquet$")
@@ -371,17 +368,15 @@ def load_cod_pcodes(iso3: str, refresh: bool) -> pd.DataFrame:
                 names = "|".join(str(n) for n in rec[1:] if n)
                 rows.append({"version": ver, "level": lvl, "pcode": rec[0], "names": names})
             f.unlink()
-    df = pd.DataFrame(rows, columns=["version", "level", "pcode", "names"])
-    PCODE_CACHE.mkdir(parents=True, exist_ok=True)
-    df.to_csv(cache, index=False, encoding="utf-8-sig")
-    return df
+    return pd.DataFrame(rows, columns=["version", "level", "pcode", "names"])
 
 
-def derive_pcodes(change_master: Path, global_pcodes: pd.DataFrame) -> pd.DataFrame:
+def derive_pcodes(change_master: Path, global_pcodes: pd.DataFrame | None) -> pd.DataFrame:
     """P-codes and names per country, version and admin level WITHOUT downloading from source.coop:
       - older versions: the codes/names the change table already holds (old_code/old_name, and new_code/new_name of
         the adjacent comparisons) - the change table lists every code of both versions it compared;
-      - the latest version: HDX global_pcodes.csv.
+      - the latest version: HDX global_pcodes.csv, when given (the old format; the pipeline now gets those P-codes
+        from the database instead: pcodeppl_cod_pcode_master, source HDX_LEGACY).
     Columns: iso3, version, level (int), pcode, names ('|' joined). Levels a comparison was not run for
     (e.g. a level that does not exist in the latest version) are NOT in here; see collect_pcodes."""
     q = f"""
@@ -392,35 +387,54 @@ def derive_pcodes(change_master: Path, global_pcodes: pd.DataFrame) -> pd.DataFr
         FROM read_parquet('{change_master.as_posix()}') WHERE new_code IS NOT NULL AND new_version <> 'latest'
     """
     old = duckdb.sql(q).df()
-    g = global_pcodes[global_pcodes["Admin Level"].str.strip().str.isdigit()]
-    new = pd.DataFrame({"iso3": g["Location"].str.upper(), "version": g["Version"], "level": g["Admin Level"].astype(int),
-                        "pcode": g["P-Code"], "name": g["Name"]})
-    both = pd.concat([old.assign(level=old["level"].astype(int)), new], ignore_index=True)
+    parts = [old.assign(level=old["level"].astype(int))]
+    if global_pcodes is not None:
+        g = global_pcodes[global_pcodes["Admin Level"].str.strip().str.isdigit()]
+        parts.append(pd.DataFrame({"iso3": g["Location"].str.upper(), "version": g["Version"],
+                                   "level": g["Admin Level"].astype(int), "pcode": g["P-Code"], "name": g["Name"]}))
+    both = pd.concat(parts, ignore_index=True)
     both["name"] = both["name"].fillna("").astype(str)
     out = both.groupby(["iso3", "version", "level", "pcode"], sort=True)["name"].agg(
         lambda s: "|".join(dict.fromkeys(n for n in s if n))).reset_index()
     return out.rename(columns={"name": "names"})
 
 
-def collect_pcodes(iso3s: list[str], derived: pd.DataFrame, versions: pd.DataFrame,
-                   refresh: bool = False, cache_only: bool = False) -> tuple[pd.DataFrame, dict[str, str]]:
+def pcode_gaps(iso: str, df: pd.DataFrame, versions: pd.DataFrame) -> list[tuple[str, int]]:
+    """(version, admin level) pairs the HDX version table lists for iso and df lacks."""
+    expected = {(r.version, int(lv)) for r in versions[versions["iso3"] == iso].itertuples()
+                for lv in r.admin_levels.split(",") if lv}
+    return sorted(expected - set(zip(df["version"], df["level"].astype(int))))
+
+
+def collect_pcodes(iso3s: list[str], derived: pd.DataFrame, versions: pd.DataFrame, stored: pd.DataFrame | None = None,
+                   no_download: bool = False, download_all: bool = False) -> tuple[pd.DataFrame, dict[str, str]]:
     """The P-code table (iso3, version, level, pcode, names) for iso3s, and where each country came from.
-    Order per country: source.coop cache file (output/cod_pcodes_sourcecoop/) -> derive_pcodes() -> download from
-    source.coop ONLY when the HDX version table says a version has an admin level that derive_pcodes() lacks.
-    refresh downloads every country again; cache_only never downloads (a gap stays a gap)."""
+    Order per country:
+      1. stored: the old versions in the database (pcodeppl_cod_pcode_master; run_pipeline.py loads a country there
+         from source.coop when it needs it), with the version/admin levels it lacks taken from derive_pcodes() (source.coop
+         does not have every level that HDX global_pcodes has for the latest version, e.g. MMR admin4-5);
+      2. else derive_pcodes() (change table + HDX global_pcodes);
+      3. a download from source.coop into memory, ONLY when the HDX version table lists a version/admin level that
+         derive_pcodes() lacks (without a database: --dry-run).
+    no_download: never 3 (a gap stays a gap). download_all: 3 for every country (--refresh-pcodes, dry run)."""
     parts, source = [], {}
     for iso in iso3s:
-        cache = PCODE_CACHE / f"{iso.lower()}.csv"
-        if cache.exists() and not refresh:
-            df, source[iso] = pd.read_csv(cache, dtype=str, keep_default_na=False), "cache"
+        mine = stored[stored["iso3"] == iso] if stored is not None else stored
+        if mine is not None and not mine.empty and not download_all:
+            df, source[iso] = mine, "database"
+            more = derived[derived["iso3"] == iso]
+            have = set(zip(mine["version"], mine["level"].astype(int)))
+            more = more[[(v, int(lv)) not in have for v, lv in zip(more["version"], more["level"])]]
+            if not more.empty:
+                df = pd.concat([mine, more], ignore_index=True)
+                source[iso] += " + change table (" + ", ".join(
+                    f"{v}/admin{lv}" for v, lv in sorted(set(zip(more["version"], more["level"].astype(int))))) + ")"
         else:
             df = derived[derived["iso3"] == iso]
-            expected = {(r.version, int(lv)) for r in versions[versions["iso3"] == iso].itertuples()
-                        for lv in r.admin_levels.split(",") if lv}
-            gaps = sorted(expected - set(zip(df["version"], df["level"].astype(int))))
-            if refresh or (gaps and not cache_only):
-                df = load_cod_pcodes(iso, True)
-                source[iso] = "source.coop" if refresh else \
+            gaps = pcode_gaps(iso, df, versions)
+            if download_all or (gaps and not no_download):
+                df = load_cod_pcodes(iso)
+                source[iso] = "source.coop" if download_all else \
                     "source.coop (change table lacks " + ", ".join(f"{v}/admin{lv}" for v, lv in gaps) + ")"
             else:
                 source[iso] = "change table + global_pcodes" + \
@@ -545,7 +559,7 @@ def country_rule(token: str) -> str:
 
 
 def build_table(og: pd.DataFrame, cod: pd.DataFrame, pcodes_for=None) -> pd.DataFrame:
-    """pcodes_for(iso3) -> P-code table (version, level, pcode, names); default: load_cod_pcodes (cache / source.coop)."""
+    """pcodes_for(iso3) -> P-code table (version, level, pcode, names); default: load_cod_pcodes (source.coop)."""
     og = og.copy()
     og["OneGMS_AdminLevel"] = og["OneGMS_AdminLevel"].fillna("")
     og["OneGMS_PCode"] = og["OneGMS_PCode"].fillna("")
@@ -601,7 +615,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--fund", default="", help="PoolfundCodeAbbrv, e.g. MLI86 (default: all funds)")
     ap.add_argument("--refresh-pcodes", action="store_true",
-                    help="re-download COD P-codes from source.coop (default: reuse output/cod_pcodes_sourcecoop/)")
+                    help="has no effect: P-codes are always downloaded from source.coop (nothing is cached)")
     ap.add_argument("--use-cache", action="store_true",
                     help="reuse the newest output/cod_versions_hdx_<ts>.csv instead of building a new one from HDX (default: build every run)")
     args = ap.parse_args()

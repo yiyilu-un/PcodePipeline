@@ -13,7 +13,8 @@ from ...common.errors import ApiError
 from ...common.pagination import page_args
 from ...extensions import db
 from ..hpc.matching import DEFAULT_CLASSES, class_of, parse_classes
-from ..locations.models import LocationResult
+from ...orm.scd2 import as_of
+from ..locations.models import LocationMaster
 from ..runs.service import latest_run_id
 from . import bp
 from .matching import ADDED_COLUMNS, CLUSTER, RESULTS, match_rows
@@ -88,7 +89,7 @@ def list_matches():
     items = [{"id": i, **{k: r.get(f, "") for k, f in FIELDS.items()}}
              for i, r in enumerate(filtered[(page - 1) * size: page * size], start=(page - 1) * size)]
     all_classes = sorted({class_of(c) for c in db.session.execute(
-        select(LocationResult.relationship_class).where(LocationResult.run_id == run_id).distinct()).scalars()}
+        select(LocationMaster.relationship_class).where(as_of(LocationMaster, run_id)).distinct()).scalars()}
         - {None})
     return jsonify({
         "items": items, "total": len(filtered), "page": page, "page_size": size,

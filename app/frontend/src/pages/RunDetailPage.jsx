@@ -135,10 +135,11 @@ export default function RunDetailPage() {
             ))}
           </tbody>
         </table>
-        {r.change_build && (
+        {r.change_table && (
           <p className="small muted">
-            Change table: <code>{r.change_build.path}</code> · {num(r.change_build.n_rows)} rows · τ match {r.change_build.tau_match}
-            {' '}· τ same {r.change_build.tau_same} · topo-tools {r.change_build.topo_tools_version}
+            Change table: {num(r.change_table.pairs_stored)} version pairs, {num(r.change_table.rows_stored)} rows
+            {r.change_table.pairs_computed != null && <> ({num(r.change_table.pairs_computed)} computed in this run, {num(r.change_table.pairs_from_database)} from the database)</>}
+            {r.change_table.tau_match != null && <> · τ match {r.change_table.tau_match} · τ same {r.change_table.tau_same} · topo-tools {r.change_table.topo_tools_version}</>}
           </p>
         )}
         <details className="params">

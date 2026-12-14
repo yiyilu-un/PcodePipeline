@@ -1,8 +1,7 @@
-"""A pipeline run (one output/runs/<run_id> folder) and its steps, as ingested."""
+"""A pipeline run (one output/runs/<run_id> folder), as ingested."""
 from __future__ import annotations
 
-from sqlalchemy import (Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, Unicode, UnicodeText,
-                        UniqueConstraint)
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, Unicode, UnicodeText
 
 from ...orm.base import TimestampMixin, db
 
@@ -19,7 +18,7 @@ class Run(TimestampMixin, db.Model):
     run_dir = Column(Unicode(512))
     params_json = Column(UnicodeText)
     sources_json = Column(UnicodeText)
-    manifest_json = Column(UnicodeText)
+    manifest_json = Column(UnicodeText)                 # the whole manifest, with its steps
     previous_run_id = Column(Unicode(32))               # the run compared against (previous ingested ok run)
     is_full = Column(Boolean, nullable=False, default=True)  # False when run with --fund / --iso3
     n_lines = Column(Integer)
@@ -27,8 +26,7 @@ class Run(TimestampMixin, db.Model):
     n_locations_review = Column(Integer)
     n_lines_review = Column(Integer)
     ingested_at = Column(DateTime)
-    # P2: the change table used, and what changed against previous_run_id
-    change_build_id = Column(Integer)
+    # what changed against previous_run_id (the change-table pairs the run used: pcodeppl_cod_change_pairs)
     lines_loaded = Column(Boolean, nullable=False, default=False)   # the SCD2 master tables include this run
     diff_added = Column(Integer)
     diff_removed = Column(Integer)
@@ -39,39 +37,9 @@ class Run(TimestampMixin, db.Model):
     lines_added = Column(Integer)
     lines_changed = Column(Integer)
     lines_removed = Column(Integer)
-    hpc_added = Column(Integer)             # pcodeppl_hpc_severities, same SCD2 rules as the lines
+    hpc_added = Column(Integer)             # pcodeppl_hpc, same SCD2 rules as the lines
     hpc_changed = Column(Integer)
     hpc_removed = Column(Integer)
-
-
-class RunDiff(db.Model):
-    """Location-level difference between a run and its previous_run_id (unchanged locations are not stored)."""
-    __tablename__ = "pcodeppl_run_diffs"
-
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    run_id = Column(Unicode(32), ForeignKey("pcodeppl_runs.id", name="FK_pcodeppl_run_diffs_run", ondelete="CASCADE"),
-                    nullable=False, index=True)
-    prev_run_id = Column(Unicode(32), nullable=False)
-    location_id = Column(Integer, ForeignKey("pcodeppl_onegms_locations_distinct.id", name="FK_pcodeppl_run_diffs_location"), nullable=False,
-                         index=True)
-    change_type = Column(Unicode(10), nullable=False)    # added | removed | changed
-    categories = Column(Unicode(50))                     # comma-separated: mapping, review, usage
-    changed_fields_json = Column(UnicodeText)            # {"field": [old, new], ...}
-
-
-class RunStep(db.Model):
-    __tablename__ = "pcodeppl_run_steps"
-    __table_args__ = (UniqueConstraint("run_id", "seq", name="UQ_pcodeppl_run_steps_run_seq"),)
-
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    run_id = Column(Unicode(32), ForeignKey("pcodeppl_runs.id", name="FK_pcodeppl_run_steps_run", ondelete="CASCADE"),
-                    nullable=False, index=True)
-    seq = Column(Integer, nullable=False)
-    step = Column(Unicode(200), nullable=False)
-    status = Column(Unicode(20))
-    rows = Column(Integer)
-    seconds = Column(Float)
-    details_json = Column(UnicodeText)   # every other key of the manifest step (counts, outputs, ...)
 
 
 class TemplateVersion(db.Model):

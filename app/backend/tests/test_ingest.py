@@ -10,7 +10,7 @@ from flask_migrate import upgrade
 
 from cod_app import create_app
 from cod_app.extensions import db
-from cod_app.modules.locations.models import Location, LocationCandidate, LocationResult
+from cod_app.modules.locations.models import LocationMaster
 from cod_app.modules.runs.ingest import ingest_run, reason_codes
 
 DIST_COLS = ["PooledFundId", "PooledFundName", "ISO3", "LocationMappedCode", "LocationName", "LocationLongitude",
@@ -90,9 +90,6 @@ def make_run(root: Path, run_id: str, split_resolved: bool, drop_line: bool = Fa
                 "valid_on": "2025-06-01", "valid_to": "2026-06-23"}] if latest != "v04" else []),
             {"iso3": "AFG", "country_name": "Afghanistan", "version": latest, "status": "LATEST",
              "valid_on": "2026-06-23"}])
-    _write(d / "staged" / "cod_pcodes.csv", ["iso3", "version", "level", "pcode", "names"],
-           [{"iso3": "AFG", "version": latest, "level": "1", "pcode": "AF01", "names": "Kabul"},
-            {"iso3": "AFG", "version": latest, "level": "2", "pcode": "AF0101", "names": "A"}])
     return d
 
 
@@ -127,31 +124,32 @@ def test_ingest_two_runs_and_api(app, tmp_path):
                                "lines", "candidates")} == {
         "run_id": "20261201_100000", "previous_run_id": None, "locations": 2, "new_locations": 2,
         "locations_review": 1, "lines": 3, "candidates": 3}
-    assert s1["master_tables"] == "lines +3 ~0 -0" and s1["pcodes_loaded"] == 2 and s1["new_versions"] == 2
+    assert s1["master_tables"] == "lines +3 ~0 -0" and s1["new_versions"] == 2 and "pcodes_loaded" not in s1
     with pytest.raises(ValueError):
         ingest_run(r1)
     s2 = ingest_run(r2)
     assert s2["previous_run_id"] == "20261201_100000" and s2["new_locations"] == 0
     assert ingest_run(r2, replace=True)["locations"] == 2
 
-    assert db.session.query(Location).count() == 2
-    assert db.session.query(LocationResult).count() == 4
-    assert db.session.query(LocationCandidate).count() == 6
-    gul = db.session.query(LocationResult).filter_by(run_id="20261201_100000", pcode_upgraded="AF3008").one()
+    # Hirat unchanged: one row; Gulran changed in run 2: one closed and one current row, same location_id
+    assert db.session.query(LocationMaster).count() == 3
+    hirat = db.session.query(LocationMaster).filter_by(onegms_pcode="30").one()
+    assert (hirat.valid_from_run_id, hirat.valid_to_run_id) == ("20261201_100000", None)
+    gul, gul2 = db.session.query(LocationMaster).filter_by(onegms_normalized_pcode="AF3008").order_by(LocationMaster.id)
+    assert (gul.valid_from_run_id, gul.valid_to_run_id) == ("20261201_100000", "20261202_100000")
+    assert (gul2.valid_from_run_id, gul2.valid_to_run_id, gul2.change_type) == ("20261202_100000", None, "changed")
+    assert gul.location_id == gul2.location_id != hirat.location_id and gul.n_candidates == 2
     assert (gul.line_count, float(gul.budget_amount)) == (2, 1500.5)
-    assert gul.relationship_class == "split" and gul.suggested_pcode is None
+    assert gul.relationship_class == "split" and gul.cod_new_pcode is None
     assert gul.review_reasons == "SPLIT_UNRESOLVED"
-    # OneGMS parent: stored on the location (newest run wins), upgraded parent on the result
-    gul_loc = db.session.get(Location, gul.location_id)
-    assert (gul_loc.parent_pcode, gul_loc.parent_name) == ("30", "Herat")
-    assert gul.parent_pcode_upgraded == "AF30"
-    hirat = db.session.query(Location).filter_by(location_pcode="30").one()
-    assert hirat.parent_pcode is None and hirat.parent_name is None
+    assert (gul2.onegms_parent_pcode, gul2.onegms_parent_location_name) == ("30", "Herat")
+    assert gul.onegms_normalized_parent_pcode == "AF30"
+    assert hirat.onegms_parent_pcode is None and hirat.onegms_parent_location_name is None
     # AllocationYear of the location's lines
-    assert (gul_loc.allocation_year, hirat.allocation_year) == ("2026", "2025|2026")
-    ingest_run(r1, replace=True)   # an older run loaded again does not overwrite the newer parent
+    assert (gul2.allocation_year, hirat.allocation_year) == ("2026", "2025|2026")
+    ingest_run(r1, replace=True)   # an older run loaded again leaves the newer history alone
     db.session.expire_all()
-    assert db.session.get(Location, gul.location_id).parent_name == "Herat"
+    assert db.session.query(LocationMaster).count() == 3
 
     c = app.test_client()
     runs = c.get("/api/runs").get_json()
@@ -161,28 +159,29 @@ def test_ingest_two_runs_and_api(app, tmp_path):
     assert detail["funds"][0]["locations_review"] == 1 and detail["funds"][0]["budget_review"] == 1500.5
     assert c.get("/api/runs/nope").status_code == 404
 
-    page = c.get("/api/locations?needs_review=0&sort=location_name").get_json()
+    page = c.get("/api/locations?needs_review=0&sort=onegms_location_name").get_json()
     assert page["run_id"] == "20261202_100000" and page["total"] == 2
-    assert {i["suggested_pcode"] for i in page["items"]} == {"AF30", "AF0102"}
+    assert {i["cod_new_pcode"] for i in page["items"]} == {"AF30", "AF0102"}
     assert c.get("/api/locations?run=20261201_100000&reason=SPLIT").get_json()["total"] == 1
     assert c.get("/api/locations?q=Gulran").get_json()["total"] == 1
     gul_item = c.get("/api/locations?q=Gulran").get_json()["items"][0]
-    assert (gul_item["parent_pcode"], gul_item["parent_name"], gul_item["parent_pcode_upgraded"]) == ("30", "Herat", "AF30")
+    assert (gul_item["onegms_parent_pcode"], gul_item["onegms_parent_location_name"], gul_item["onegms_normalized_parent_pcode"]) == ("30", "Herat", "AF30")
     assert c.get("/api/locations?q=Herat").get_json()["total"] == 1
     gul_detail = c.get(f"/api/locations/{gul_item['id']}").get_json()
-    assert gul_detail["location"]["parent_name"] == "Herat" and gul_detail["history"][0]["parent_pcode_upgraded"] == "AF30"
+    assert gul_detail["location"]["onegms_parent_location_name"] == "Herat" and gul_detail["history"][0]["onegms_normalized_parent_pcode"] == "AF30"
     filt = c.get("/api/locations/filters?run=20261201_100000").get_json()
     assert filt["reasons"] == ["SPLIT_UNRESOLVED"] and filt["funds"][0]["iso3"] == "AFG"
 
     loc_id = gul.location_id
     hist = c.get(f"/api/locations/{loc_id}").get_json()
-    assert [h["run_id"] for h in hist["history"]] == ["20261202_100000", "20261201_100000"]
-    assert hist["history"][0]["changed"] is True and hist["history"][1]["changed"] is False
+    assert [h["valid_from_run_id"] for h in hist["history"]] == ["20261202_100000", "20261201_100000"]
+    assert hist["history"][0]["changed_fields"]["cod_new_pcode"] == [None, "AF0102"]
+    assert hist["history"][1]["changed_fields"] == {}
     assert len(hist["history"][0]["candidates"]) == 2
 
 
 def test_diff_lines_and_cod(app, tmp_path):
-    from cod_app.modules.cod.models import CodPcode, CodVersion
+    from cod_app.modules.cod.models import CodPcodeMaster, CodVersion
     from cod_app.modules.locations.models import OnegmsLocation as Line
     c = app.test_client()
     ingest_run(make_run(tmp_path, "20261201_100000", split_resolved=False))
@@ -192,28 +191,27 @@ def test_diff_lines_and_cod(app, tmp_path):
     assert s2["master_tables"] == "lines +0 ~1 -1"
     assert s2["diff"].startswith("+0 -0 ~2") and "review resolved 1" in s2["diff"]
     assert s2["new_versions"] == 1 and s2["changed_versions"] == 1   # v05 new; v04 LATEST -> HISTORIC
-    assert db.session.query(CodPcode).count() == 4
 
     d = c.get("/api/runs/20261202_100000/diff").get_json()
-    assert d["stored"] is True and d["a"]["id"] == "20261201_100000"
+    assert d["a"]["id"] == "20261201_100000"
     assert d["summary"]["changed"] == 2 and d["summary"]["review_resolved"] == 1
-    gul = next(i for i in d["items"] if i["location_name"] == "Gulran")
-    assert gul["fields"]["suggested_pcode"] == [None, "AF0102"] and "mapping" in gul["categories"]
+    gul = next(i for i in d["items"] if i["onegms_location_name"] == "Gulran")
+    assert gul["fields"]["cod_new_pcode"] == [None, "AF0102"] and "mapping" in gul["categories"]
     assert gul["fields"]["line_count"] == [2, 1]
     assert c.get("/api/runs/20261202_100000/diff?transition=resolved").get_json()["total"] == 1
     assert c.get("/api/runs/20261202_100000/diff?category=usage").get_json()["total"] == 2
-    # reversed pair is computed live
+    # reversed pair
     live = c.get("/api/runs/20261201_100000/diff?against=20261202_100000").get_json()
-    assert live["stored"] is False and live["summary"]["changed"] == 2
+    assert live["summary"]["changed"] == 2
 
     detail = c.get("/api/runs/20261202_100000").get_json()
     assert {u["version"] for u in detail["cod_updates"]} == {"v04", "v05"}
     runs = {r["id"]: r for r in c.get("/api/runs").get_json()}
     assert runs["20261202_100000"]["diff_changed"] == 2 and runs["20261202_100000"]["lines_removed"] == 1
 
-    hirat = next(i["id"] for i in c.get("/api/locations?q=Hirat").get_json()["items"] if i["location_name"] == "Hirat")
+    hirat = next(i["id"] for i in c.get("/api/locations?q=Hirat").get_json()["items"] if i["onegms_location_name"] == "Hirat")
     loc = c.get(f"/api/locations/{hirat}").get_json()
-    assert loc["history"][0]["changed_fields"] == {"latest_version": ["v04", "v05"], "budget_amount": [200.0, 250.0]}
+    assert loc["history"][0]["changed_fields"] == {"cod_new_version": ["v04", "v05"], "budget_amount": [200.0, 250.0]}
     assert [ln["budget_amount"] for ln in loc["lines"]] == [250.0]
 
     # replacing the newest run undoes and redoes its line history
@@ -228,7 +226,17 @@ def test_diff_lines_and_cod(app, tmp_path):
     cod = c.get("/api/cod/countries").get_json()
     assert cod[0]["iso3"] == "AFG" and cod[0]["latest_version"] == "v05" and cod[0]["versions"] == 3
     assert db.session.query(CodVersion).filter_by(version="v04").one().status == "HISTORIC"
+    # the COD pages show the P-codes of pcodeppl_cod_pcode_master: current rows only
+    def unit(pcode, closed=None):
+        return CodPcodeMaster(iso3="AFG", level=len(pcode) // 2 - 1, pcode=pcode, name="x", pcode_format="LEGACY",
+                              version="v05", valid_on="2026-06-23", is_latest_version=False, source="SOURCECOOP",
+                              row_key=f"k{pcode}{closed}", row_hash="h", change_type="added",
+                              valid_from_run_id="s1", valid_to_run_id=closed)
+    db.session.add_all([unit("AF01"), unit("AF0101"), unit("AF0102", closed="s2")])
+    db.session.commit()
     assert c.get("/api/cod/pcodes?iso3=AFG&version=v05&q=AF01").get_json()["total"] == 2
+    assert c.get("/api/cod/countries").get_json()[0]["pcodes_latest"] == 2
+    assert c.get("/api/cod/countries/AFG").get_json()["versions"][-1]["pcodes_by_level"] == {"1": 1, "2": 1}
     assert c.get("/api/cod/countries/AFG").get_json()["versions"][0]["version"] == "v01"
 
 
@@ -240,62 +248,81 @@ def test_out_of_order_ingest_relinks(app, tmp_path):
     from cod_app.modules.runs.ingest import rebuild_lines
     from cod_app.modules.runs.models import Run
     assert db.session.get(Run, "20261202_100000").previous_run_id == "20261201_100000"
+    db.session.expire_all()
     assert dict(rebuild_lines()) == {"20261201_100000": "lines +3 ~0 -0", "20261202_100000": "lines +0 ~0 -0"}
+    # the rebuilt history holds both runs: Gulran's split was resolved in the second
+    rows = db.session.query(LocationMaster).order_by(LocationMaster.id).all()
+    assert [(r.onegms_pcode, r.valid_from_run_id, r.valid_to_run_id) for r in rows] == [
+        ("30", "20261201_100000", None), ("3008", "20261201_100000", "20261202_100000"), ("3008", "20261202_100000", None)]
+    assert db.session.get(Run, "20261202_100000").diff_review_resolved == 1
+
+
+def _edit_dist(folder, edit):
+    path = folder / "curated" / "onegms_distinct_locations.csv"
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    _write(path, DIST_COLS, edit(rows))
+
+
+def test_location_master_versions(app, tmp_path):
+    M = LocationMaster
+    ingest_run(make_run(tmp_path, "20261201_100000", split_resolved=True))
+    ids = {r.onegms_pcode: r.location_id for r in db.session.query(M)}
+
+    # same content, coordinates written with more zeros: no new rows
+    same = make_run(tmp_path, "20261202_100000", split_resolved=True)
+    _edit_dist(same, lambda rows: [{**r, "LocationLongitude": r["LocationLongitude"] + "00"} for r in rows])
+    assert ingest_run(same)["location_master"] == "+0 ~0 -0"
+
+    # Gulran gone, then back: the same location_id
+    gone = make_run(tmp_path, "20261203_100000", split_resolved=True)
+    _edit_dist(gone, lambda rows: rows[:1])
+    assert ingest_run(gone)["location_master"] == "+0 ~0 -1"
+    c = app.test_client()
+    assert c.get("/api/locations").get_json()["total"] == 1
+    assert c.get("/api/locations?run=20261202_100000").get_json()["total"] == 2
+    shown = c.get(f"/api/locations/{ids['3008']}").get_json()
+    assert shown["history"][0]["valid_to_run_id"] == "20261203_100000"
+    assert c.get("/api/runs/20261203_100000/diff").get_json()["summary"]["removed"] == 1
+    s = ingest_run(make_run(tmp_path, "20261204_100000", split_resolved=True))
+    assert s["location_master"] == "+1 ~0 -0" and s["new_locations"] == 0
+    assert {r.onegms_pcode: r.location_id for r in db.session.query(M).filter(M.valid_to_run_id.is_(None))} == ids
+
+    # a --iso3 run for another country leaves Afghanistan alone, although it lists its locations unmapped
+    other = make_run(tmp_path, "20261205_100000", split_resolved=True)
+    _edit_dist(other, lambda rows: [{**r, "new_code": "", "COD_SplitPCode": ""} for r in rows])
+    m = json.loads((other / "manifest.json").read_text())
+    m["parameters"]["iso3"] = ["SDN"]
+    (other / "manifest.json").write_text(json.dumps(m))
+    assert ingest_run(other)["location_master"] == "+0 ~0 -0"
+    assert c.get("/api/locations").get_json()["total"] == 2
+    assert {i["cod_new_pcode"] for i in c.get("/api/locations").get_json()["items"]} == {"AF30", "AF0102"}
 
 
 def test_manual_cod_sync(app, tmp_path, monkeypatch):
-    import pandas as pd
-
-    from cod_app.modules.cod import sync as cod_sync
-    from cod_app.modules.cod.models import CodPcode, CodVersion
+    """The COD page button refreshes the crosswalk only: the legacy versions are frozen (legacy_cod.py)."""
+    from cod_app.modules.cod.models import CodVersion
 
     ingest_run(make_run(tmp_path, "20261201_100000", split_resolved=True))
-    versions = pd.DataFrame([
-        {"iso3": "AFG", "country_name": "Afghanistan", "version": "v01", "status": "HISTORIC",
-         "admin_levels": "1,2", "admin_level_max": "2", "valid_on": "2018-05-22",
-         "valid_to": "2025-06-01", "feature_counts": "", "issue": ""},
-        {"iso3": "AFG", "country_name": "Afghanistan", "version": "v04", "status": "HISTORIC",
-         "admin_levels": "1,2", "admin_level_max": "2", "valid_on": "2025-06-01",
-         "valid_to": "2026-06-23", "feature_counts": "", "issue": ""},
-        {"iso3": "AFG", "country_name": "Afghanistan", "version": "v05", "status": "LATEST",
-         "admin_levels": "1,2", "admin_level_max": "2", "valid_on": "2026-06-23",
-         "valid_to": "", "feature_counts": "", "issue": ""},
-    ])
-    latest = pd.DataFrame([
-        {"Location": "AFG", "Version": "v05", "Admin Level": "1", "P-Code": "AF01", "Name": "Kabul",
-         "Parent P-Code": ""},
-        {"Location": "AFG", "Version": "v05", "Admin Level": "2", "P-Code": "AF0101", "Name": "A",
-         "Parent P-Code": "AF01"},
-    ])
-    monkeypatch.setattr(cod_sync, "_download_hdx", lambda: (versions, latest))
+    before = [(v.version, v.status) for v in db.session.query(CodVersion).order_by(CodVersion.version)]
+    import cod_app.modules.cod.country_crosswalk as cw
+    monkeypatch.setattr(cw, "refresh_country_crosswalk", lambda: {"crosswalk_rows": 3})
 
     result = app.test_client().post("/api/cod/sync")
+    assert result.status_code == 200 and result.get_json()["crosswalk_rows"] == 3
+    assert [(v.version, v.status) for v in db.session.query(CodVersion).order_by(CodVersion.version)] == before
+
+
+def test_manual_country_pcode_sync(app, monkeypatch):
+    """The button on a COD country page: pcode master sync of that country, history and HDX file again."""
+    from cod_app.modules.cod import pcode_master as pm
+    calls = []
+    monkeypatch.setattr(pm, "sync_pcode_master", lambda iso3s, **kw: calls.append((iso3s, kw)) or {
+        "sync_id": "s1", "added": 2, "changed": 1, "removed": 0, "failed": {}})
+    result = app.test_client().post("/api/cod/countries/afg/pcodes/sync")
     assert result.status_code == 200
-    assert result.get_json()["pcodes_loaded"] == 2
-    assert db.session.query(CodVersion).filter_by(version="v05", status="LATEST").count() == 1
-    assert db.session.query(CodVersion).filter_by(version="v04", status="HISTORIC").count() == 1
-    assert db.session.query(CodPcode).filter_by(version="v05").count() == 2
-
-
-def test_manual_country_pcode_sync(app, tmp_path, monkeypatch):
-    import pandas as pd
-
-    from cod_app.modules.cod import sync as cod_sync
-    from cod_app.modules.cod.models import CodPcode
-
-    ingest_run(make_run(tmp_path, "20261201_100000", split_resolved=True))
-    before = db.session.query(CodPcode).filter_by(iso3="AFG", version="v04", pcode="AF01").one()
-    original_first_seen = before.first_seen_run_id
-    sourcecoop = pd.DataFrame([
-        {"iso3": "AFG", "version": "v04", "level": 1, "pcode": "AF01", "names": "Kabul updated"},
-        {"iso3": "AFG", "version": "v04", "level": 1, "pcode": "AF02", "names": "New unit"},
-    ])
-    monkeypatch.setattr(cod_sync, "_download_sourcecoop_pcodes", lambda _iso3: sourcecoop)
-
-    result = app.test_client().post("/api/cod/countries/AFG/pcodes/sync")
-    assert result.status_code == 200
-    body = result.get_json()
-    assert body["iso3"] == "AFG" and body["pcodes_loaded"] == 2 and body["versions"] == 1
-    rows = db.session.query(CodPcode).filter_by(iso3="AFG", version="v04", level=1).order_by(CodPcode.pcode).all()
-    assert [(r.pcode, r.name) for r in rows] == [("AF01", "Kabul updated"), ("AF02", "New unit")]
-    assert rows[0].first_seen_run_id == original_first_seen
+    assert {k: result.get_json()[k] for k in ("iso3", "added", "changed", "removed")} == {
+        "iso3": "AFG", "added": 2, "changed": 1, "removed": 0}
+    assert calls == [(["AFG"], {"refresh_history": True, "force": True})]
+    monkeypatch.setattr(pm, "sync_pcode_master", lambda iso3s, **kw: {"failed": {"AFG": "HDX is down"}})
+    assert app.test_client().post("/api/cod/countries/AFG/pcodes/sync").status_code == 502

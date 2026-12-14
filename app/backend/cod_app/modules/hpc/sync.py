@@ -42,11 +42,15 @@ def sync_hpc_reference() -> dict:
         sync_id = datetime.now().strftime("%Y%m%d_%H%M%S_sync")
         manual = SimpleNamespace(id=sync_id, hpc_added=0, hpc_changed=0, hpc_removed=0)
         load_hpc(manual, hpc)
+        from ..runs.service import latest_run_id
+        from .matching import refresh_hpc_match
+        run_id = latest_run_id()
+        match = refresh_hpc_match(run_id) if run_id else {}
         db.session.commit()
         return {
             "rows": len(hpc), "added": manual.hpc_added, "changed": manual.hpc_changed,
             "removed": manual.hpc_removed, "synced_at": datetime.now().isoformat(timespec="seconds"),
-            "sync_id": sync_id,
+            "sync_id": sync_id, **match,
         }
     except Exception:
         db.session.rollback()

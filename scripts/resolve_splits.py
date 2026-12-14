@@ -28,9 +28,10 @@ COD_ManualReview. Not resolved: it becomes "split: <method> (<where the point fa
 
 Boundaries come from the source.coop copy of COD-AB (the same data the change table is built from):
     https://data.source.coop/hdx/cod-ab/matched/<iso3>/<version>/<iso3>_admin<N>/<iso3>_admin<N>.parquet
-vNN files never change and are cached in output/cod_boundaries_sourcecoop/; `latest` is downloaded on every run
-(into the run's raw/cod_boundaries/ when run_pipeline.py passes raw_dir). The version behind `latest` is read from
-the file and checked against COD_LatestVersion.
+run_pipeline.py passes raw_dir: every file is downloaded into the run's raw/cod_boundaries/, which goes away with the
+run (only countries with splits need them). Without raw_dir (this script on its own) the vNN files, which never
+change, are kept in output/cod_boundaries_sourcecoop/ and `latest` for one day. The version behind `latest` is read
+from the file and checked against COD_LatestVersion.
 """
 from __future__ import annotations
 
@@ -54,12 +55,14 @@ RESOLVED = "point_in_new_unit"
 
 
 def boundary_file(iso3: str, version: str, level: int, raw_dir: Path | None = None) -> Path:
-    """Local copy of one source.coop boundary parquet (downloaded when missing)."""
+    """Local copy of one source.coop boundary parquet (downloaded when missing): in raw_dir/cod_boundaries/ when
+    given (a pipeline run), else in the cache folder."""
     low = iso3.lower()
     name = f"{low}_admin{level}"
-    if version == "latest":
-        folder = (raw_dir / "cod_boundaries") if raw_dir else CACHE_DIR / "latest"
-        path = folder / f"{name}_latest.parquet"
+    if raw_dir:
+        path = raw_dir / "cod_boundaries" / f"{name}_{version}.parquet"
+    elif version == "latest":
+        path = CACHE_DIR / "latest" / f"{name}_latest.parquet"
     else:
         path = CACHE_DIR / low / f"{name}_{version}.parquet"
     # `latest` changes when COD publishes a new version: outside a run folder its cache is kept for one day only

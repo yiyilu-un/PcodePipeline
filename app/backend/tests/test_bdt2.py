@@ -16,8 +16,8 @@ CSV = """PFId,PFName,Pcode,LocPath,AdminName,TotTarg,TotAch,TotProjects
 
 
 def _hpc(pcode, cluster, ic, year=2025):   # the Hirat line of make_run is allocated in 2025
-    return HpcSeverity(row_key=f"{year}|{pcode}|{cluster}", plan_year=year, pcode=pcode, cluster=cluster, ic_severity=ic,
-                       admin0_pcode="AF", disaggregation_location="Hirat>Hirat", row_hash="x", change_type="new",
+    return HpcSeverity(row_key=f"{year}|{pcode}|{cluster}", plan_year=year, hpc_pcode=pcode, cluster=cluster, ic_severity=ic,
+                       hpc_admin0_pcode="AF", hpc_location_name="Hirat>Hirat", row_hash="x", change_type="new",
                        valid_from_run_id="20261201_100000")
 
 

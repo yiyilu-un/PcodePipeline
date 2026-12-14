@@ -2,7 +2,8 @@
 from flask import current_app, jsonify, request
 from sqlalchemy import case, false, literal, null, or_, select
 
-from ..locations.models import LocationResult
+from ...orm.scd2 import as_of
+from ..locations.models import LocationMaster
 
 from ...common.pagination import paginate
 from ...common.errors import ApiError
@@ -37,7 +38,7 @@ def list_hpc():
     if matches is not None:
         any_match = matches.c.pcode.is_not(None)
         onegms_mapped = case((any_match, 1), else_=0)
-        onegms_new_code = case((any_match, H.pcode), else_=null())
+        onegms_new_code = case((any_match, H.hpc_pcode), else_=null())
         onegms_new_name = matches.c.name
     else:
         any_match = false()
@@ -56,13 +57,13 @@ def list_hpc():
         conditions.append(any_match if args["mapped"] == "1" else ~any_match)
     if args.get("q"):
         q = f"%{args['q']}%"
-        conditions.append(or_(H.pcode.like(q), H.disaggregation_location.like(q),
+        conditions.append(or_(H.hpc_pcode.like(q), H.hpc_location_name.like(q),
                               H.country.like(q), H.cluster.like(q), H.global_cluster_name.like(q)))
 
     columns = {
         "plan_year": H.plan_year, "plan_id": H.plan_id, "country": H.country, "custom_ref": H.custom_ref,
-        "cluster": H.cluster, "disaggregation_location": H.disaggregation_location, "pcode": H.pcode,
-        "admin0_pcode": H.admin0_pcode, "admin1_pcode": H.admin1_pcode,
+        "cluster": H.cluster, "hpc_location_name": H.hpc_location_name, "hpc_pcode": H.hpc_pcode,
+        "hpc_admin0_pcode": H.hpc_admin0_pcode, "hpc_admin1_pcode": H.hpc_admin1_pcode,
         "people_in_need": H.people_in_need, "people_targeted": H.people_targeted,
         "people_targeted_prioritized": H.people_targeted_prioritized, "people_reached": H.people_reached,
         "people_reached_prioritized": H.people_reached_prioritized, "adm_level": H.adm_level,
@@ -89,7 +90,7 @@ def list_hpc():
                                      .order_by(H.adm_level)).scalars().all(),
     }
     all_classes = sorted({class_of(c) for c in db.session.execute(
-        select(LocationResult.relationship_class).where(LocationResult.run_id == run_id).distinct()).scalars()}
+        select(LocationMaster.relationship_class).where(as_of(LocationMaster, run_id)).distinct()).scalars()}
         - {None}) if run_id else []
     out["match"] = {"run_id": run_id, "classes": classes, "default_classes": list(DEFAULT_CLASSES),
                     "all_classes": all_classes}

@@ -6,28 +6,31 @@ from ...common.errors import ApiError, NotFound
 from ...common.pagination import paginate
 from ...extensions import db
 from . import bp
-from .models import CodChange, CodChangeBuild, CodPcode, CodVersion
+from .change_pairs import current_pairs
+from .models import CodChange, CodChangePair, CodPcodeMaster, CodVersion
 from .sync import sync_cod_reference, sync_country_pcodes
 
+P = CodPcodeMaster
+P_CURRENT = P.valid_to_run_id.is_(None)
 VERSION_FIELDS = ["iso3", "country_name", "version", "status", "admin_levels", "admin_level_max", "valid_on",
                   "valid_to", "feature_counts", "issue", "first_seen_run_id", "last_seen_run_id",
                   "status_changed_run_id"]
 
 
-def _latest_build_id() -> int | None:
-    return db.session.execute(select(CodChangeBuild.id).order_by(CodChangeBuild.first_used_run_id.desc(),
-                                                                 CodChangeBuild.id.desc())).scalars().first()
+def _current_changes():
+    """Rows of each country's change-table pairs of its latest run."""
+    return CodChange.pair_id.in_(select(CodChangePair.id).where(current_pairs()))
 
 
 @bp.get("/countries")
 def countries():
     """One row per country: number of versions, the latest one, P-codes loaded and OneGMS use."""
-    from ..locations.models import Location
+    from ..locations.models import LocationMaster as M
     s = db.session
     versions = s.execute(select(CodVersion).order_by(CodVersion.iso3, CodVersion.version)).scalars().all()
     pcodes = dict(((i, v), n) for i, v, n in s.execute(
-        select(CodPcode.iso3, CodPcode.version, func.count()).group_by(CodPcode.iso3, CodPcode.version)).all())
-    used = dict(s.execute(select(Location.iso3, func.count()).group_by(Location.iso3)).all())
+        select(P.iso3, P.version, func.count()).where(P_CURRENT).group_by(P.iso3, P.version)).all())
+    used = dict(s.execute(select(M.iso3, func.count()).where(M.valid_to_run_id.is_(None)).group_by(M.iso3)).all())
     by_iso: dict = {}
     for v in versions:
         by_iso.setdefault(v.iso3, []).append(v)
@@ -43,7 +46,7 @@ def countries():
 
 @bp.post("/sync")
 def sync():
-    """Manually refresh COD versions and current P-codes from HDX, without a pipeline run."""
+    """Manually refresh the country crosswalk (the legacy COD versions are frozen: legacy_cod.py)."""
     try:
         return jsonify(sync_cod_reference())
     except Exception as e:
@@ -54,7 +57,7 @@ def sync():
 
 @bp.post("/countries/<iso3>/pcodes/sync")
 def sync_pcodes(iso3: str):
-    """Refresh one country's P-codes from Source Cooperative."""
+    """Refresh one country's P-codes: HDX and source.coop (pcodeppl_cod_pcode_master)."""
     try:
         return jsonify(sync_country_pcodes(iso3))
     except Exception as e:
@@ -71,36 +74,36 @@ def country(iso3: str):
     if not versions:
         raise NotFound(f"no COD versions for {iso3}")
     counts = {}
-    for v, l, n in s.execute(select(CodPcode.version, CodPcode.level, func.count()).where(CodPcode.iso3 == iso3)
-                             .group_by(CodPcode.version, CodPcode.level)).all():
+    for v, l, n in s.execute(select(P.version, P.level, func.count()).where(P.iso3 == iso3, P_CURRENT)
+                             .group_by(P.version, P.level)).all():
         counts.setdefault(v, {})[l] = n
-    build = request.args.get("build", type=int) or _latest_build_id()
+    change_run = s.execute(select(func.max(CodChangePair.last_used_run_id)).where(
+        CodChangePair.iso3 == iso3)).scalar()
     changes = s.execute(
-        select(CodChange.old_version, CodChange.adm_level, CodChange.relationship_class, func.count())
-        .where(CodChange.build_id == build, CodChange.iso3 == iso3)
-        .group_by(CodChange.old_version, CodChange.adm_level, CodChange.relationship_class)).all()
+        select(CodChange.cod_old_version, CodChange.adm_level, CodChange.relationship_class, func.count())
+        .where(_current_changes(), CodChange.iso3 == iso3)
+        .group_by(CodChange.cod_old_version, CodChange.adm_level, CodChange.relationship_class)).all()
     change_summary: dict = {}
     for ov, lvl, rel, n in changes:
         key = f"{ov}|{lvl}"
-        change_summary.setdefault(key, {"old_version": ov, "adm_level": lvl, "total": 0})
+        change_summary.setdefault(key, {"cod_old_version": ov, "adm_level": lvl, "total": 0})
         change_summary[key][rel or "none"] = n
         change_summary[key]["total"] += n
     return jsonify({
         "iso3": iso3, "country_name": versions[0].country_name,
         "versions": [{**{f: getattr(v, f) for f in VERSION_FIELDS},
                       "pcodes_by_level": counts.get(v.version, {})} for v in versions],
-        "build_id": build,
-        "changes": sorted(change_summary.values(), key=lambda x: (x["old_version"] or "", x["adm_level"] or 0)),
+        "change_run_id": change_run,
+        "changes": sorted(change_summary.values(), key=lambda x: (x["cod_old_version"] or "", x["adm_level"] or 0)),
     })
 
 
 @bp.get("/pcodes")
 def pcodes():
     a = request.args
-    P = CodPcode
     cols = {"iso3": P.iso3, "version": P.version, "level": P.level, "pcode": P.pcode, "name": P.name,
             "parent_pcode": P.parent_pcode}
-    stmt = select(P.id.label("id"), *[c.label(k) for k, c in cols.items()])
+    stmt = select(P.id.label("id"), *[c.label(k) for k, c in cols.items()]).where(P_CURRENT)
     if a.get("iso3"):
         stmt = stmt.where(P.iso3 == a["iso3"].upper())
     if a.get("version"):
@@ -117,32 +120,33 @@ def pcodes():
 def changes():
     a = request.args
     C = CodChange
-    cols = {"iso3": C.iso3, "adm_level": C.adm_level, "old_version": C.old_version, "new_version": C.new_version,
-            "old_code": C.old_code, "old_name": C.old_name, "new_code": C.new_code, "new_name": C.new_name,
+    cols = {"iso3": C.iso3, "adm_level": C.adm_level, "cod_old_version": C.cod_old_version, "cod_new_version": C.cod_new_version,
+            "cod_old_pcode": C.cod_old_pcode, "cod_old_location_name": C.cod_old_location_name, "cod_new_pcode": C.cod_new_pcode, "cod_new_location_name": C.cod_new_location_name,
             "relationship_class": C.relationship_class, "match_method": C.match_method, "a_in_b": C.a_in_b,
             "b_in_a": C.b_in_a, "similarity": C.similarity}
-    build = a.get("build", type=int) or _latest_build_id()
-    stmt = select(C.id.label("id"), *[c.label(k) for k, c in cols.items()]).where(C.build_id == build)
+    stmt = select(C.id.label("id"), *[c.label(k) for k, c in cols.items()]).where(_current_changes())
     if a.get("iso3"):
         stmt = stmt.where(C.iso3 == a["iso3"].upper())
-    if a.get("old_version"):
-        stmt = stmt.where(C.old_version == a["old_version"])
+    if a.get("cod_old_version"):
+        stmt = stmt.where(C.cod_old_version == a["cod_old_version"])
     if a.get("level"):
         stmt = stmt.where(C.adm_level == int(a["level"]))
     if a.get("relationship"):
         stmt = stmt.where(C.relationship_class == a["relationship"])
     if a.get("q"):
         q = f"%{a['q']}%"
-        stmt = stmt.where(or_(C.old_code.like(q), C.new_code.like(q), C.old_name.like(q), C.new_name.like(q)))
-    out = paginate(db.session, stmt, cols, default_sort="old_code", default_size=50)
-    out["build_id"] = build
-    return jsonify(out)
+        stmt = stmt.where(or_(C.cod_old_pcode.like(q), C.cod_new_pcode.like(q), C.cod_old_location_name.like(q), C.cod_new_location_name.like(q)))
+    return jsonify(paginate(db.session, stmt, cols, default_sort="cod_old_pcode", default_size=50))
 
 
-@bp.get("/builds")
-def builds():
-    rows = db.session.execute(select(CodChangeBuild).order_by(CodChangeBuild.id.desc())).scalars().all()
-    return jsonify([{"id": b.id, "path": b.path, "finished_at": b.finished_at.isoformat() if b.finished_at else None,
-                     "tau_match": b.tau_match, "tau_same": b.tau_same, "only_compare_with_latest":
-                     b.only_compare_with_latest, "topo_tools_version": b.topo_tools_version, "countries": b.countries,
-                     "n_rows": b.n_rows, "first_used_run_id": b.first_used_run_id} for b in rows])
+@bp.get("/change-pairs")
+def change_pairs():
+    """The stored change-table pairs of a country (?iso3=), newest use first."""
+    P = CodChangePair
+    stmt = select(P).order_by(P.last_used_run_id.desc(), P.adm_level, P.old_version)
+    if request.args.get("iso3"):
+        stmt = stmt.where(P.iso3 == request.args["iso3"].upper())
+    fields = ("id", "iso3", "adm_level", "old_version", "new_version", "comparison_type", "old_valid_on",
+              "new_valid_on", "tau_match", "tau_same", "topo_tools_version", "n_rows", "computed_on",
+              "first_used_run_id", "last_used_run_id")
+    return jsonify([{f: getattr(p, f) for f in fields} for p in db.session.execute(stmt).scalars()])

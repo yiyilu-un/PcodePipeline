@@ -17,7 +17,7 @@ function Browser({ kind, iso3, versions, latestVersion }) {
   const query = useQuery({
     queryKey: [kind, iso3, p],
     queryFn: () => (isChanges
-      ? api.codChanges({ iso3, old_version: p.version, level: p.level, relationship: p.relationship, q: p.q, page: p.page, page_size: 25 })
+      ? api.codChanges({ iso3, cod_old_version: p.version, level: p.level, relationship: p.relationship, q: p.q, page: p.page, page_size: 25 })
       : api.codPcodes({ iso3, version: p.version, level: p.level, q: p.q, page: p.page, page_size: 25 })),
     placeholderData: keepPreviousData,
   })
@@ -31,12 +31,12 @@ function Browser({ kind, iso3, versions, latestVersion }) {
   const columns = isChanges
     ? [
         { key: 'adm_level', label: 'Adm', align: 'right' },
-        { key: 'old_version', label: 'From' },
-        { key: 'old_code', label: 'Old P-code', render: (r) => <code>{r.old_code}</code> },
-        { key: 'old_name', label: 'Old name' },
+        { key: 'cod_old_version', label: 'From' },
+        { key: 'cod_old_pcode', label: 'Old P-code', render: (r) => <code>{r.cod_old_pcode}</code> },
+        { key: 'cod_old_location_name', label: 'Old name' },
         { key: 'relationship_class', label: 'Change' },
-        { key: 'new_code', label: `New P-code (${'latest'})`, render: (r) => <code>{r.new_code}</code> },
-        { key: 'new_name', label: 'New name' },
+        { key: 'cod_new_pcode', label: `New P-code (${'latest'})`, render: (r) => <code>{r.cod_new_pcode}</code> },
+        { key: 'cod_new_location_name', label: 'New name' },
         { key: 'a_in_b', label: 'old in new', align: 'right', render: (r) => f3(r.a_in_b) },
         { key: 'b_in_a', label: 'new in old', align: 'right', render: (r) => f3(r.b_in_a) },
       ]
@@ -83,7 +83,7 @@ function Browser({ kind, iso3, versions, latestVersion }) {
       <ErrorBox error={query.error} />
       <ErrorBox error={pcodeSync.error} />
       {pcodeSync.isSuccess && (
-        <p className="sync-ok">Source Cooperative sync completed: {num(pcodeSync.data.pcodes_loaded)} P-codes loaded across {num(pcodeSync.data.versions)} versions.</p>
+        <p className="sync-ok">P-code sync completed (HDX and source.coop): +{num(pcodeSync.data.added)} added, ~{num(pcodeSync.data.changed)} changed, −{num(pcodeSync.data.removed)} removed.</p>
       )}
       {isChanges && (
         <p className="muted small"><b>Disclaimer:</b> This change table compares each From version to the Latest version ({latestVersion}).</p>
@@ -143,15 +143,15 @@ export default function CodCountryPage() {
 
       {data.changes.length > 0 && (
         <section className="card change-summary">
-          <h2>Change table summary <span className="muted small">(old version → latest, change-table build #{data.build_id})</span></h2>
+          <h2>Change table summary <span className="muted small">(old version → latest{data.change_run_id ? <>, as used by run {runLabel(data.change_run_id)}</> : ''})</span></h2>
           <table className="mini wide">
             <thead>
               <tr><th>From</th><th>Adm</th><th className="num">Rows</th>{REL.map((r) => <th key={r} className="num">{r}</th>)}</tr>
             </thead>
             <tbody>
               {data.changes.map((c) => (
-                <tr key={`${c.old_version}${c.adm_level}`}>
-                  <td>{c.old_version}</td><td>admin{c.adm_level}</td><td className="num">{num(c.total)}</td>
+                <tr key={`${c.cod_old_version}${c.adm_level}`}>
+                  <td>{c.cod_old_version}</td><td>admin{c.adm_level}</td><td className="num">{num(c.total)}</td>
                   {REL.map((r) => <td key={r} className="num">{c[r] ? num(c[r]) : ''}</td>)}
                 </tr>
               ))}

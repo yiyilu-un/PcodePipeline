@@ -46,7 +46,7 @@ Inputs (defaults: newest file in output/)
     onegms_locations_*.csv                      OneGMS extract (raw, or with the OneGMS_* level columns)
     onegms_location_master_year_cod_versions_ALL_*.csv   version table (build_onegms_cod_candidate_mapping.py)
     output/cod_change/cod_change_master.parquet change table (build_cod_change_master*.py)
-    source.coop                                 P-codes + names per version (cached in output/cod_pcodes_sourcecoop/)
+    source.coop                                 P-codes + names per version (downloaded; the pipeline passes them in)
 
 Results are candidates based on unvalidated COD change tables.
 
@@ -126,7 +126,7 @@ def norm(s) -> str:
 # COD P-codes and names per version (source.coop)
 # ------------------------------------------------------------------
 
-def load_cod_pcodes(iso3: str, refresh: bool) -> pd.DataFrame:
+def load_cod_pcodes(iso3: str, refresh: bool = False) -> pd.DataFrame:
     """version, level, pcode, names for every vNN folder (shared with build_onegms_cod_candidate_mapping.py)."""
     return vt.load_cod_pcodes(iso3, refresh)
 

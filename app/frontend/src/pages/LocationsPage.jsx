@@ -13,7 +13,7 @@ export default function LocationsPage() {
   const nav = useNavigate()
   const params = Object.fromEntries(sp.entries())
   const page = Number(params.page || 1)
-  const sort = params.sort === 'budget_amount' ? 'location_name' : params.sort || 'location_name'
+  const sort = params.sort === 'budget_amount' ? 'onegms_location_name' : params.sort || 'onegms_location_name'
   const dir = params.sort === 'budget_amount' ? 'asc' : params.dir || 'asc'
 
   const set = (patch, resetPage = true) => {
@@ -44,24 +44,24 @@ export default function LocationsPage() {
     { key: 'allocation_year', label: 'Allocation year', render: (r) => r.allocation_year ? r.allocation_year.split('|').join(', ') : <span className="muted">–</span> },
     { key: 'admin_level', label: 'Adm', align: 'right' },
     {
-      key: 'parent_name', label: 'OneGMS parent',
-      render: (r) => r.parent_name || r.parent_pcode
-        ? <span>{r.parent_name} {r.parent_pcode && <code className="muted">{r.parent_pcode}</code>}</span>
+      key: 'onegms_parent_location_name', label: 'OneGMS parent',
+      render: (r) => r.onegms_parent_location_name || r.onegms_parent_pcode
+        ? <span>{r.onegms_parent_location_name} {r.onegms_parent_pcode && <code className="muted">{r.onegms_parent_pcode}</code>}</span>
         : <span className="muted">–</span>,
     },
-    { key: 'location_name', label: 'OneGMS name', render: (r) => <b>{r.location_name}</b> },
-    { key: 'location_pcode', label: 'OneGMS P-code', render: (r) => <code>{r.location_pcode}</code> },
-    { key: 'pcode_upgraded', label: 'OneGMS normalized P-code', render: (r) => <code>{r.pcode_upgraded}</code> },
-    { key: 'parent_pcode_upgraded', label: 'OneGMS normalized parent P-code', render: (r) => r.parent_pcode_upgraded ? <code>{r.parent_pcode_upgraded}</code> : <span className="muted">–</span> },
-    { key: 'source_version', label: 'COD version (source → latest)', render: (r) => r.source_version && <span>{r.source_version} → {r.latest_version}</span> },
+    { key: 'onegms_location_name', label: 'OneGMS name', render: (r) => <b>{r.onegms_location_name}</b> },
+    { key: 'onegms_pcode', label: 'OneGMS P-code', render: (r) => <code>{r.onegms_pcode}</code> },
+    { key: 'onegms_normalized_pcode', label: 'OneGMS normalized P-code', render: (r) => <code>{r.onegms_normalized_pcode}</code> },
+    { key: 'onegms_normalized_parent_pcode', label: 'OneGMS normalized parent P-code', render: (r) => r.onegms_normalized_parent_pcode ? <code>{r.onegms_normalized_parent_pcode}</code> : <span className="muted">–</span> },
+    { key: 'cod_old_version', label: 'COD version (source → latest)', render: (r) => r.cod_old_version && <span>{r.cod_old_version} → {r.cod_new_version}</span> },
     { key: 'relationship_class', label: 'COD change' },
     {
-      key: 'suggested_pcode', label: 'Final suggested P-code (COD)',
-      render: (r) => r.suggested_pcode
-        ? <code>{r.suggested_pcode}</code>
+      key: 'cod_new_pcode', label: 'Final suggested P-code (COD)',
+      render: (r) => r.cod_new_pcode
+        ? <code>{r.cod_new_pcode}</code>
         : <span className="muted">{r.n_candidates > 1 ? `${r.n_candidates} COD candidates` : '–'}</span>,
     },
-    { key: 'suggested_name', label: 'Final suggested name (COD)', render: (r) => r.suggested_name || <span className="muted">–</span> },
+    { key: 'cod_new_location_name', label: 'Final suggested name (COD)', render: (r) => r.cod_new_location_name || <span className="muted">–</span> },
     { key: 'review_reasons', label: 'Review', render: (r) => <ReasonChips codes={r.review_reasons} /> },
     { key: 'line_count', label: 'Lines', align: 'right', render: (r) => num(r.line_count) },
     { key: 'hpc_rows', label: 'HPC rows', align: 'right', render: (r) => r.hpc_rows ? num(r.hpc_rows) : <span className="muted">–</span> },

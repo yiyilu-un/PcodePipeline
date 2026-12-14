@@ -18,7 +18,7 @@ from ...common.errors import ApiError, BadRequest
 from ...common.pagination import page_args
 from ...extensions import db
 from ...orm.scd2 import as_of
-from ..locations.models import Location, LocationResult, OnegmsLocation
+from ..locations.models import LocationMaster, OnegmsLocation
 from . import bp
 from .matching import class_of, in_classes, matched_codes, on_hpc_row, parse_classes
 from .models import HpcSeverity
@@ -29,6 +29,9 @@ HPC_FIELDS = ("plan_year", "plan_id", "country", "cluster", "global_cluster_id",
               "pcode", "disaggregation_location", "adm_level", "admin0_pcode", "admin1_pcode",
               "severity", "ic_severity", "people_in_need", "people_targeted", "people_targeted_prioritized",
               "people_reached", "people_reached_prioritized")
+# API field -> pcodeppl_hpc column, where they differ
+HPC_ATTRS = {"pcode": "hpc_pcode", "disaggregation_location": "hpc_location_name", "admin0_pcode": "hpc_admin0_pcode",
+             "admin1_pcode": "hpc_admin1_pcode"}
 
 
 def _check_api_key() -> None:
@@ -49,14 +52,14 @@ def _int_arg(name: str) -> int | None:
 
 
 def _locations_by_pcode(run_id: str, pcodes: list[str], classes: list[str]) -> dict[tuple[str, int], list[dict]]:
-    R, L = LocationResult, Location
-    stmt = (select(L.id.label("location_id"), L.pooled_fund_id, L.pooled_fund_name, L.iso3,
-                   L.location_mapped_code.label("template"), L.location_name,
-                   L.location_pcode.label("onegms_pcode"), L.admin_level, R.suggested_pcode, R.suggested_name,
-                   R.relationship_class, R.needs_review)
-            .join(L, L.id == R.location_id)
-            .where(R.run_id == run_id, R.suggested_pcode.in_(pcodes), in_classes(R.relationship_class, classes))
-            .order_by(L.pooled_fund_id, L.location_mapped_code, L.id))
+    M = LocationMaster
+    stmt = (select(M.location_id, M.pooled_fund_id, M.pooled_fund_name, M.iso3,
+                   M.location_mapped_code.label("template"), M.onegms_location_name.label("location_name"),
+                   M.onegms_pcode, M.admin_level, M.cod_new_pcode.label("suggested_pcode"),
+                   M.cod_new_location_name.label("suggested_name"),
+                   M.relationship_class, M.needs_review)
+            .where(as_of(M, run_id), M.cod_new_pcode.in_(pcodes), in_classes(M.relationship_class, classes))
+            .order_by(M.pooled_fund_id, M.location_mapped_code, M.location_id))
     found = [dict(row) for row in db.session.execute(stmt).mappings()]
     # allocation years of these locations' lines as of the run: a location matches only HPC rows of these plan years
     years: dict[int, set[int]] = {}
@@ -78,14 +81,14 @@ def _locations_by_pcode(run_id: str, pcodes: list[str], classes: list[str]) -> d
 
 
 def _items(run_id: str, rows: list, classes: list[str]) -> list[dict]:
-    pcodes = sorted({r.pcode for r in rows if r.pcode})
+    pcodes = sorted({r.hpc_pcode for r in rows if r.hpc_pcode})
     locations: dict[tuple[str, int], list[dict]] = {}
     for i in range(0, len(pcodes), 1000):   # SQL Server allows about 2100 parameters per query
         locations.update(_locations_by_pcode(run_id, pcodes[i:i + 1000], classes))
     items = []
     for r in rows:
-        found = locations.get(((r.pcode or "").upper(), r.plan_year), [])
-        items.append({**{f: getattr(r, f) for f in HPC_FIELDS}, "matched": bool(found),
+        found = locations.get(((r.hpc_pcode or "").upper(), r.plan_year), [])
+        items.append({**{f: getattr(r, HPC_ATTRS.get(f, f)) for f in HPC_FIELDS}, "matched": bool(found),
                       "matched_locations": found})
     return items
 
@@ -168,9 +171,9 @@ def hpc_matches():
         conditions.append(H.cluster == args["cluster"])
     pcodes = [c.strip() for c in args.get("pcode", "").split(",") if c.strip()]
     if pcodes:
-        conditions.append(H.pcode.in_(pcodes))
+        conditions.append(H.hpc_pcode.in_(pcodes))
 
-    query = select(H).outerjoin(matches, on_hpc_row(matches)).where(*conditions).order_by(H.plan_year.desc(), H.pcode, H.cluster, H.id)
+    query = select(H).outerjoin(matches, on_hpc_row(matches)).where(*conditions).order_by(H.plan_year.desc(), H.hpc_pcode, H.cluster, H.id)
     if output == "csv":   # the whole result in one file, no paging
         return _csv_response(run_id, _items(run_id, db.session.execute(query).scalars().all(), classes))
 

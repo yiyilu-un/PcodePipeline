@@ -7,23 +7,24 @@ A location is compared on the fields below. A field change falls in one category
 When either run is partial, only what both runs mapped is compared: funds present in both runs (--fund), and
 only the countries given with --iso3 (a --iso3 run lists every fund but maps only those countries).
 
-The diff of a run against its previous_run_id is stored in pcodeppl_run_diffs (and counts on pcodeppl_runs) at ingest;
-any other pair is computed on request with the same function.
+The rows are computed on request from pcodeppl_onegms_location_master; the counts against previous_run_id are stored on
+pcodeppl_runs at ingest.
 """
 from __future__ import annotations
 
 import json
 from collections import Counter, defaultdict
 
-from sqlalchemy import delete, insert, select
+from sqlalchemy import select
 
 from ...extensions import db
-from ..locations.models import Location, LocationResult
-from .models import Run, RunDiff
+from ...orm.scd2 import as_of
+from ..locations.models import LocationMaster
+from .models import Run
 
 CATEGORIES = {
-    "mapping": ["pcode_upgraded", "source_version", "latest_version", "old_pcode", "relationship_class",
-                "suggested_pcode", "split_pcode", "n_candidates"],
+    "mapping": ["onegms_normalized_pcode", "cod_old_version", "cod_new_version", "cod_old_pcode", "relationship_class",
+                "cod_new_pcode", "cod_split_pcode", "n_candidates"],
     "review": ["needs_review", "review_reasons"],
     "usage": ["line_count", "budget_amount"],
 }
@@ -40,11 +41,10 @@ def _norm(field: str, v):
 
 
 def _load(run_id: str) -> dict[int, dict]:
-    cols = [getattr(LocationResult, f) for f in FIELDS]
+    M = LocationMaster
+    cols = [getattr(M, f) for f in FIELDS]
     rows = db.session.execute(
-        select(LocationResult.location_id, Location.pooled_fund_id, Location.iso3, *cols)
-        .join(Location, Location.id == LocationResult.location_id)
-        .where(LocationResult.run_id == run_id)
+        select(M.location_id, M.pooled_fund_id, M.iso3, *cols).where(as_of(M, run_id))
     ).all()
     out = {}
     for r in rows:
@@ -102,31 +102,18 @@ def summarize(rows: list[dict]) -> dict:
 
 
 def store_diff(run: Run) -> dict | None:
-    """(Re)compute and store the diff of run against run.previous_run_id; counts go on the run."""
-    db.session.execute(delete(RunDiff).where(RunDiff.run_id == run.id))
+    """(Re)compute the diff of run against run.previous_run_id and store its counts on the run."""
     if not run.previous_run_id:
         for f in ("diff_added", "diff_removed", "diff_changed", "diff_mapping_changed", "diff_review_resolved",
                   "diff_review_new"):
             setattr(run, f, None)
         return None
     rows = compute_diff(run.previous_run_id, run.id)
-    payload = [{"run_id": run.id, "prev_run_id": run.previous_run_id, "location_id": r["location_id"],
-                "change_type": r["change_type"], "categories": ",".join(r["categories"]) or None,
-                "changed_fields_json": json.dumps(r["fields"], ensure_ascii=False)} for r in rows]
-    for i in range(0, len(payload), 2000):
-        db.session.execute(insert(RunDiff), payload[i:i + 2000])
     s = summarize(rows)
     run.diff_added, run.diff_removed, run.diff_changed = s["added"], s["removed"], s["changed"]
     run.diff_mapping_changed = s["mapping_changed"]
     run.diff_review_resolved, run.diff_review_new = s["review_resolved"], s["review_new"]
     return s
-
-
-def stored_diff(run: Run) -> list[dict]:
-    rows = db.session.execute(select(RunDiff).where(RunDiff.run_id == run.id)).scalars().all()
-    return [{"location_id": r.location_id, "change_type": r.change_type,
-             "categories": (r.categories or "").split(",") if r.categories else [],
-             "fields": json.loads(r.changed_fields_json or "{}")} for r in rows]
 
 
 def expected_previous(run: Run) -> str | None:

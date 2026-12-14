@@ -8,7 +8,7 @@ from __future__ import annotations
 ONEGMS_COLUMNS: list[tuple[str, str, str]] = [
     ("OneGMS_AdminLevel", "onegms_admin_level", "int"),
     ("OneGMS_PCode", "onegms_pcode", "str100"),
-    ("OneGMS_PCode_Upgraded", "onegms_pcode_upgraded", "str100"),
+    ("OneGMS_PCode_Upgraded", "onegms_normalized_pcode", "str100"),
     ("OneGMS_locationName", "onegms_location_name", "str400"),
     ("PooledFundId", "pooled_fund_id", "int"),
     ("PooledFundName", "pooled_fund_name", "str200"),

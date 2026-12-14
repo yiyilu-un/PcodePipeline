@@ -12,10 +12,10 @@ HPC_COLUMNS: list[tuple[str, str, str]] = [
     ("country", "country", "str100"),
     ("CustomRef", "custom_ref", "str50"),
     ("Cluster", "cluster", "str100"),
-    ("Disaggregation_location", "disaggregation_location", "str400"),
-    ("Pcode", "pcode", "str100"),
-    ("Admin0_Pcode", "admin0_pcode", "str20"),
-    ("Admin1_Pcode", "admin1_pcode", "str100"),
+    ("Disaggregation_location", "hpc_location_name", "str400"),
+    ("Pcode", "hpc_pcode", "str100"),
+    ("Admin0_Pcode", "hpc_admin0_pcode", "str20"),
+    ("Admin1_Pcode", "hpc_admin1_pcode", "str100"),
     ("People_in_need", "people_in_need", "float"),
     ("People_targeted", "people_targeted", "float"),
     ("PeopleTargeted_prioritized", "people_targeted_prioritized", "float"),
@@ -31,13 +31,13 @@ HPC_COLUMNS: list[tuple[str, str, str]] = [
 
 
 class HpcSeverity(db.Model):
-    """Key: plan_year|Pcode|Cluster (unique in hpc.csv)."""
-    __tablename__ = "pcodeppl_hpc_severities"
+    """Key: plan_year|Pcode|Cluster (unique in hpc.csv). Other systems read this table directly."""
+    __tablename__ = "pcodeppl_hpc"
     __table_args__ = (
-        Index("IX_pcodeppl_hpc_severities_key", "row_key", "valid_to_run_id"),
-        Index("IX_pcodeppl_hpc_severities_pcode", "pcode", "adm_level", "valid_to_run_id"),
-        Index("IX_pcodeppl_hpc_severities_from", "valid_from_run_id"),
-        Index("IX_pcodeppl_hpc_severities_to", "valid_to_run_id"),
+        Index("IX_pcodeppl_hpc_key", "row_key", "valid_to_run_id"),
+        Index("IX_pcodeppl_hpc_pcode", "hpc_pcode", "adm_level", "valid_to_run_id"),
+        Index("IX_pcodeppl_hpc_from", "valid_from_run_id"),
+        Index("IX_pcodeppl_hpc_to", "valid_to_run_id"),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -47,10 +47,10 @@ class HpcSeverity(db.Model):
     country = Column(Unicode(100))
     custom_ref = Column(Unicode(50))
     cluster = Column(Unicode(100))
-    disaggregation_location = Column(Unicode(400))
-    pcode = Column(Unicode(100))
-    admin0_pcode = Column(Unicode(20))
-    admin1_pcode = Column(Unicode(100))
+    hpc_location_name = Column(Unicode(400))
+    hpc_pcode = Column(Unicode(100))
+    hpc_admin0_pcode = Column(Unicode(20))
+    hpc_admin1_pcode = Column(Unicode(100))
     people_in_need = Column(Float)
     people_targeted = Column(Float)
     people_targeted_prioritized = Column(Float)
@@ -62,6 +62,12 @@ class HpcSeverity(db.Model):
     global_cluster_id = Column(Integer)
     global_cluster_name = Column(Unicode(200))
     pf_id = Column(Integer)
+    # The OneGMS locations the row matches (matching.refresh_hpc_match), empty when none. Not from hpc.csv, so not part
+    # of row_hash: refreshed in place on the current rows after every run and HPC sync. Several locations are #-joined,
+    # in the same order in both columns.
+    onegms_normalized_pcode = Column(Unicode(400))
+    onegms_location_name = Column(Unicode(1000))
+    onegms_allocation_year = Column(Integer)        # = plan_year when matched
     # versioning
     row_hash = Column(Unicode(64), nullable=False)
     change_type = Column(Unicode(10), nullable=False)

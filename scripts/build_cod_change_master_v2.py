@@ -19,6 +19,10 @@ Outputs go to a NEW timestamped folder  output/cod_change_YYYYMMDD_HHMMSS/ :
     parts/                            - one small parquet per pair (lets an interrupted run resume)
     run_info.json                     - thresholds, versions, start/end time
 
+--known-pairs FILE (run_pipeline.py: the pairs already in the database) lists pairs that need not be computed again:
+a pair whose two parquet files have the same sha256 as a known pair is logged as "stored" and not run. The result of
+a pair depends only on the two files, the thresholds and the topo-tools version, which the caller matches.
+
 The relationships are CANDIDATE mappings produced with default thresholds;
 they are not results validated by the COD team.
 
@@ -74,9 +78,11 @@ RUNLOG_FIELDS = [
     "iso3", "adm_level", "old_version", "new_version", "comparison_type",
     "status", "detail", "n_rows", "unchanged", "renamed", "modified",
     "relocated", "split", "merge", "complex", "created", "removed",
-    "seconds",
+    "seconds", "old_sha256", "new_sha256",
 ]
 CLASSES = RUNLOG_FIELDS[8:17]
+# (iso3, adm_level, old_version, new_version, old_sha256, new_sha256) already computed elsewhere (--known-pairs)
+KNOWN: set[tuple] = set()
 
 
 # ------------------------------------------------------------------
@@ -415,9 +421,14 @@ def process_country(c: Country, con, exe, args, runlog: list[dict], sink: Sink):
                         emit({**base, "status": "skipped_identical",
                               "detail": f"same sha256 {sa[:12]}"})
                         continue
+                    if sa and sb and (c.iso, lvl, a, b, sa, sb) in KNOWN:
+                        emit({**base, "status": "stored", "detail": "computed before (--known-pairs)",
+                              "old_sha256": sa, "new_sha256": sb})
+                        continue
                     if dest.exists() and not args.rerun:
                         sink.add_part(dest)
-                        emit({**base, "status": "ok_cached", **class_counts(con, dest)})
+                        emit({**base, "status": "ok_cached", **class_counts(con, dest),
+                              "old_sha256": sa, "new_sha256": sb})
                         continue
                     fa, fb = local(a, lvl), local(b, lvl)
                     csv = run_change(con, exe, fa, fb, work, args)
@@ -432,7 +443,7 @@ def process_country(c: Country, con, exe, args, runlog: list[dict], sink: Sink):
                     save_part(con, csv, dest, meta)
                     sink.add_part(dest)
                     emit({**base, "status": "ok", **class_counts(con, dest),
-                          "seconds": round(time.time() - t0, 1)})
+                          "seconds": round(time.time() - t0, 1), "old_sha256": sa, "new_sha256": sb})
                 except Exception as e:
                     emit({**base, "status": "error", "detail": str(e)[:500],
                           "seconds": round(time.time() - t0, 1)})
@@ -472,6 +483,8 @@ def main():
                     help="with --out-dir: recompute pairs already in parts/")
     ap.add_argument("--workers", type=int, default=4, help="countries processed in parallel")
     ap.add_argument("--out-dir", help="resume/reuse this folder instead of creating a new timestamped one")
+    ap.add_argument("--known-pairs", help="JSON list of [iso3, adm_level, old_version, new_version, old_sha256, "
+                                         "new_sha256] that are not computed again (status stored)")
     ap.add_argument("--only-compare-with-latest", type=int, choices=[0, 1], default=1,
                     help="1 (default): every version is compared with latest only (fastest; enough for "
                          "map_onegms_pcodes_to_latest). 0: every older version with every newer version "
@@ -479,6 +492,10 @@ def main():
     args = ap.parse_args()
 
     global OUT_DIR, PARTS_DIR, LATEST_ALIAS
+    if args.known_pairs:
+        KNOWN.update((str(i).lower(), int(lv), a, b, sa, sb) for i, lv, a, b, sa, sb in
+                     json.loads(Path(args.known_pairs).read_text(encoding="utf-8")))
+        print(f"{len(KNOWN)} known pairs: not computed again", flush=True)
     started = datetime.now()
     if args.out_dir:
         OUT_DIR = Path(args.out_dir)
@@ -532,7 +549,7 @@ def main():
         "finished": finished.isoformat(timespec="seconds"),
         "elapsed_minutes": round((finished - started).total_seconds() / 60, 1),
         "tau_match": args.tau_match, "tau_same": args.tau_same,
-        "only_compare_with_latest": args.only_compare_with_latest,
+        "only_compare_with_latest": args.only_compare_with_latest, "known_pairs": len(KNOWN),
         "topo_tools_version": TT_VERSION,
         "countries": len(found), "master_csv_rows": sink.master_rows,
         "runlog_status_counts": status_counts,

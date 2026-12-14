@@ -1,4 +1,5 @@
-"""COD reference data: versions (HDX metadata), P-codes per version, and change-table builds (old -> latest)."""
+"""COD reference data: versions (HDX metadata), P-codes of every version (pcode master), and the change table
+(old -> latest), one computed version pair at a time."""
 from __future__ import annotations
 
 from sqlalchemy import (Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, Unicode, UnicodeText,
@@ -28,34 +29,24 @@ class CodVersion(db.Model):
     status_changed_run_id = Column(Unicode(32))  # last run where status / valid_to changed (e.g. LATEST -> HISTORIC)
 
 
-class CodPcode(db.Model):
-    """staged/cod_pcodes.csv, one row per iso3 x version x level x P-code. A version's P-codes are loaded once."""
-    __tablename__ = "pcodeppl_cod_pcodes"
-    __table_args__ = (Index("IX_pcodeppl_cod_pcodes_lookup", "iso3", "version", "level", "pcode"),
-                      Index("IX_pcodeppl_cod_pcodes_pcode", "pcode"))
-
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    iso3 = Column(Unicode(3), nullable=False)
-    version = Column(Unicode(10), nullable=False)
-    level = Column(Integer, nullable=False)
-    pcode = Column(Unicode(100), nullable=False)
-    name = Column(Unicode(1000))
-    parent_pcode = Column(Unicode(100))          # from HDX global_pcodes (latest versions only)
-    first_seen_run_id = Column(Unicode(32))
-
-
 class CodPcodeMaster(TimestampMixin, db.Model):
     """Every COD unit of every version, old and new P-code format in one table (pcode_master.sync_pcode_master).
     One snapshot = iso3 x pcode_format x version x valid_on; exactly one snapshot per country is the latest.
     pcode is stored as published in that version. In the ISO3 format (AFG.001.001) srcid holds the publisher's
-    source id, usually the old P-code (AF0101); old and new rows join on LEGACY.pcode = ISO3.srcid."""
+    source id, usually the old P-code (AF0101); old and new rows join on LEGACY.pcode = ISO3.srcid.
+
+    Versioned over syncs like the other master tables (orm/scd2.py): when HDX changes a unit's name, parent or srcid
+    under the same COD version, the old row is closed and a new one added. **Current rows: valid_to_run_id IS NULL**
+    (valid_from_run_id / valid_to_run_id hold the id of the sync, YYYYMMDD_HHMMSS_sync). valid_to, is_latest_version,
+    source, source_modified, country_name and pf_fund_id are updated in place on the current rows, not versioned."""
     __tablename__ = "pcodeppl_cod_pcode_master"
     __table_args__ = (
-        UniqueConstraint("iso3", "pcode_format", "version", "valid_on", "level", "pcode",
-                         name="UQ_pcodeppl_cod_pcode_master_unit"),
+        UniqueConstraint("row_key", "valid_from_run_id", name="UQ_pcodeppl_cod_pcode_master_version"),
+        Index("IX_pcodeppl_cod_pcode_master_key", "row_key", "valid_to_run_id"),
+        Index("IX_pcodeppl_cod_pcode_master_country", "iso3", "valid_to_run_id"),
         Index("IX_pcodeppl_cod_pcode_master_pcode", "pcode"),
         Index("IX_pcodeppl_cod_pcode_master_srcid", "srcid"),
-        Index("IX_pcodeppl_cod_pcode_master_latest", "iso3", "is_latest_version"),
+        Index("IX_pcodeppl_cod_pcode_master_latest", "iso3", "is_latest_version", "valid_to_run_id"),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -72,47 +63,69 @@ class CodPcodeMaster(TimestampMixin, db.Model):
     valid_on = Column(Unicode(10))
     valid_to = Column(Unicode(10))
     is_latest_version = Column(Boolean, nullable=False, default=False)
-    source = Column(Unicode(20), nullable=False)         # HDX | SOURCECOOP
+    source = Column(Unicode(20), nullable=False)         # HDX | SOURCECOOP | HDX_LEGACY (legacy_cod.py)
+    source_modified = Column(Unicode(80))                # HDX file: last_modified|md5; a sync skips an unchanged file
     latitude = Column(Float)                             # not loaded yet
     longitude = Column(Float)                            # not loaded yet
+    # versioning
+    row_key = Column(Unicode(200), nullable=False)       # iso3|pcode_format|version|valid_on|level|pcode
+    row_hash = Column(Unicode(64), nullable=False)       # name, parent_pcode, srcid (pcode_master.unit_hash)
+    change_type = Column(Unicode(10), nullable=False)    # added | changed
+    valid_from_run_id = Column(Unicode(32), nullable=False)
+    valid_to_run_id = Column(Unicode(32))
 
 
-class CodChangeBuild(db.Model):
-    """One change-table folder (output/cod_change_<ts> or <run>/cod_change)."""
-    __tablename__ = "pcodeppl_cod_change_builds"
+class CodChangePair(db.Model):
+    """One comparison of two COD versions of a country and admin level by topo-tools (build_cod_change_master_v2.py),
+    kept for good: its result depends only on the two parquet files (their sha256), the thresholds and the topo-tools
+    version, so a run reuses it instead of computing it again (cod/change_pairs.py). A new COD version has new files,
+    hence new pairs. The rows are in pcodeppl_cod_changes."""
+    __tablename__ = "pcodeppl_cod_change_pairs"
+    __table_args__ = (
+        UniqueConstraint("iso3", "adm_level", "old_version", "new_version", "old_sha256", "new_sha256", "tau_match",
+                         "tau_same", "topo_tools_version", name="UQ_pcodeppl_cod_change_pairs_pair"),
+        Index("IX_pcodeppl_cod_change_pairs_used", "iso3", "last_used_run_id"),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    path = Column(Unicode(512), nullable=False, unique=True)   # relative to the project output folder
-    started_at = Column(DateTime)
-    finished_at = Column(DateTime)
-    tau_match = Column(Float)
-    tau_same = Column(Float)
-    only_compare_with_latest = Column(Integer)
-    topo_tools_version = Column(Unicode(20))
-    countries = Column(Integer)
-    n_rows = Column(Integer)
-    run_info_json = Column(UnicodeText)
+    iso3 = Column(Unicode(3), nullable=False)
+    adm_level = Column(Integer, nullable=False)
+    old_version = Column(Unicode(10), nullable=False)
+    new_version = Column(Unicode(10), nullable=False)       # vNN or latest (the source.coop folder)
+    comparison_type = Column(Unicode(20))                    # to_latest | adjacent | non_adjacent
+    old_sha256 = Column(Unicode(64))                         # of the parquet files compared; empty = unknown, the
+    new_sha256 = Column(Unicode(64))                         # pair is then computed again by the next run
+    old_valid_on = Column(Unicode(10))
+    new_valid_on = Column(Unicode(10))
+    tau_match = Column(Float, nullable=False)
+    tau_same = Column(Float, nullable=False)
+    topo_tools_version = Column(Unicode(20), nullable=False)
+    n_rows = Column(Integer, nullable=False, default=0)
+    computed_on = Column(Unicode(10))                        # date topo-tools ran
     first_used_run_id = Column(Unicode(32))
+    last_used_run_id = Column(Unicode(32))                   # the COD pages show each country's pairs of its last run
 
 
 class CodChange(db.Model):
+    """One row of a pair's change table: an old unit and a new unit it relates to."""
     __tablename__ = "pcodeppl_cod_changes"
-    __table_args__ = (Index("IX_pcodeppl_cod_changes_lookup", "build_id", "iso3", "adm_level", "old_version", "old_code"),)
+    __table_args__ = (Index("IX_pcodeppl_cod_changes_lookup", "pair_id", "cod_old_pcode"),
+                      Index("IX_pcodeppl_cod_changes_country", "iso3", "adm_level", "cod_old_version"))
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    build_id = Column(Integer, ForeignKey("pcodeppl_cod_change_builds.id", name="FK_pcodeppl_cod_change_builds", ondelete="CASCADE"),
-                      nullable=False)
+    pair_id = Column(Integer, ForeignKey("pcodeppl_cod_change_pairs.id", name="FK_pcodeppl_cod_changes_pair",
+                                         ondelete="CASCADE"), nullable=False)
     iso3 = Column(Unicode(3), nullable=False)
     adm_level = Column(Integer)
-    old_version = Column(Unicode(10))
-    new_version = Column(Unicode(10))
+    cod_old_version = Column(Unicode(10))
+    cod_new_version = Column(Unicode(10))
     comparison_type = Column(Unicode(20))
-    old_valid_on = Column(Unicode(10))
-    new_valid_on = Column(Unicode(10))
-    old_code = Column(Unicode(100))
-    old_name = Column(Unicode(400))
-    new_code = Column(Unicode(100))
-    new_name = Column(Unicode(400))
+    cod_old_valid_on = Column(Unicode(10))
+    cod_new_valid_on = Column(Unicode(10))
+    cod_old_pcode = Column(Unicode(100))
+    cod_old_location_name = Column(Unicode(400))
+    cod_new_pcode = Column(Unicode(100))
+    cod_new_location_name = Column(Unicode(400))
     relationship_class = Column(Unicode(20))
     match_method = Column(Unicode(50))
     a_in_b = Column(Float)

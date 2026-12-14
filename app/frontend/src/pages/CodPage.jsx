@@ -34,9 +34,9 @@ export default function CodPage() {
     <div className="page">
       <h1>COD versions <button onClick={() => sync.mutate()} disabled={sync.isPending}>{sync.isPending ? 'Syncing…' : 'Sync latest'}</button></h1>
       <p className="lead">COD-AB versions per country (HDX), as seen by the ingested runs, with P-codes and the change table.</p>
-      <p className="muted small">Manual sync refreshes HDX version metadata and current P-codes. Change tables are rebuilt only by a full pipeline run.</p>
+      <p className="muted small">These are the legacy COD versions (old P-codes, v01, v02, …), frozen since HDX switched to the new P-code format; the pipeline maps to the newest of them. Manual sync refreshes the country crosswalk. P-codes come from <code>flask cod sync-pcode-master</code>; change tables are computed by pipeline runs.</p>
       {sync.isSuccess && (
-        <p className="sync-ok">Sync completed: {num(sync.data.versions)} versions across {num(sync.data.countries)} countries; {num(sync.data.pcodes_loaded)} current P-codes loaded.</p>
+        <p className="sync-ok">Sync completed: {num(sync.data.versions)} versions across {num(sync.data.countries)} countries; country crosswalk refreshed.</p>
       )}
       <ErrorBox error={sync.error} />
       <div className="filters">

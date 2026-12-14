@@ -18,7 +18,7 @@ from ...extensions import db
 from ...orm.scd2 import as_of
 from ..hpc.matching import class_of
 from ..hpc.models import HpcSeverity
-from ..locations.models import Location, LocationResult, OnegmsLocation
+from ..locations.models import LocationMaster, OnegmsLocation
 
 CLUSTER = "HNRP"
 # match_result code -> label
@@ -53,13 +53,13 @@ class Reference:
 
     def __init__(self, run_id: str, classes: list[str]):
         self.classes = set(classes)
-        L, R, H = Location, LocationResult, HpcSeverity
+        M, H = LocationMaster, HpcSeverity
         self.results = defaultdict(list)
         self.iso_of_fund: dict[str, str] = {}
-        for r in db.session.execute(select(L.id, L.pooled_fund_id, L.iso3, L.location_pcode, R.pcode_upgraded,
-                                           R.suggested_pcode, R.suggested_name, R.relationship_class, R.review_text)
-                                    .join(R, R.location_id == L.id).where(R.run_id == run_id)):
-            self.results[(str(r.pooled_fund_id), r.location_pcode)].append(r)
+        for r in db.session.execute(select(M.location_id, M.pooled_fund_id, M.iso3, M.onegms_pcode, M.onegms_normalized_pcode,
+                                           M.cod_new_pcode, M.cod_new_location_name, M.relationship_class, M.review_text)
+                                    .where(as_of(M, run_id))):
+            self.results[(str(r.pooled_fund_id), r.onegms_pcode)].append(r)
             if r.iso3:
                 self.iso_of_fund[str(r.pooled_fund_id)] = r.iso3
         O = OnegmsLocation
@@ -71,14 +71,14 @@ class Reference:
         self.hnrp = {}          # pcode -> newest plan year's row
         self.hnrp_years = defaultdict(dict)   # pcode -> plan year -> row
         self.by_country = defaultdict(list)
-        for h in db.session.execute(select(H.pcode, H.admin0_pcode, H.disaggregation_location, H.ic_severity,
+        for h in db.session.execute(select(H.hpc_pcode, H.hpc_admin0_pcode, H.hpc_location_name, H.ic_severity,
                                            H.plan_year).where(current, H.cluster == CLUSTER).order_by(H.plan_year)):
-            self.hnrp[h.pcode] = h
-            self.hnrp_years[h.pcode][h.plan_year] = h
+            self.hnrp[h.hpc_pcode] = h
+            self.hnrp_years[h.hpc_pcode][h.plan_year] = h
         for h in self.hnrp.values():
-            self.by_country[h.admin0_pcode].append(h)
+            self.by_country[h.hpc_admin0_pcode].append(h)
         self.clusters = defaultdict(set)
-        for pcode, cluster in db.session.execute(select(H.pcode, H.cluster).where(current).distinct()):
+        for pcode, cluster in db.session.execute(select(H.hpc_pcode, H.cluster).where(current).distinct()):
             self.clusters[pcode].add(cluster)
 
     def hpc_says(self, code: str) -> str:
@@ -86,7 +86,7 @@ class Reference:
         h = self.hnrp.get(code)
         if h:
             ic = h.ic_severity if h.ic_severity is not None else "empty"
-            return f"HPC has {code} '{h.disaggregation_location}' (HNRP IC severity {ic})"
+            return f"HPC has {code} '{h.hpc_location_name}' (HNRP IC severity {ic})"
         if code in self.clusters:
             others = ", ".join(sorted(c for c in self.clusters[code] if c)[:4])
             return f"HPC has {code} only for clusters {others} (no HNRP row)"
@@ -100,18 +100,18 @@ class Reference:
         a0 = self.admin0(iso3)
         no_country = f"HPC has no HNRP data for {iso3 or 'this country'}"
         found = self.results.get((fund_id, pcode), [])
-        good = [r for r in found if class_of(r.relationship_class) in self.classes and r.suggested_pcode]
-        codes = sorted({r.suggested_pcode for r in good})
-        names = sorted({r.suggested_name for r in good if r.suggested_name})
+        good = [r for r in found if class_of(r.relationship_class) in self.classes and r.cod_new_pcode]
+        codes = sorted({r.cod_new_pcode for r in good})
+        names = sorted({r.cod_new_location_name for r in good if r.cod_new_location_name})
         rows = []
         for c in codes:   # per code, the newest HPC plan year that is an allocation year of one of its locations
-            years = set().union(*(self.years[r.id] for r in good if r.suggested_pcode == c))
+            years = set().union(*(self.years[r.location_id] for r in good if r.cod_new_pcode == c))
             year = max((y for y in years if y in self.hnrp_years.get(c, {})), default=None)
             if year is not None:
                 rows.append(self.hnrp_years[c][year])
         out = {"iso3": iso3, "suggested_pcode": "|".join(codes), "suggested_name": "|".join(names),
                "ic_severity": "|".join(str(h.ic_severity) for h in rows if h.ic_severity is not None),
-               "hpc_location": "|".join(h.disaggregation_location or "" for h in rows),
+               "hpc_location": "|".join(h.hpc_location_name or "" for h in rows),
                "plan_year": "|".join(sorted({str(h.plan_year) for h in rows})), "name_check": ""}
 
         def done(result: str, reason: str) -> dict:
@@ -125,25 +125,25 @@ class Reference:
             why = "; ".join(sorted({r.review_text for r in found if r.review_text}))[:300] or (
                 "COD change not selected: " + ", ".join(sorted({class_of(r.relationship_class) or "none"
                                                                for r in found})))
-            tried = [pcode] + sorted({r.pcode_upgraded for r in found if r.pcode_upgraded} - {pcode})
+            tried = [pcode] + sorted({r.onegms_normalized_pcode for r in found if r.onegms_normalized_pcode} - {pcode})
             hpc = "; ".join(self.hpc_says(c) for c in tried) if a0 else no_country
             return done("no_suggested", f"Pipeline: {why}. {hpc}")
         if not a0:
             return done("no_country_data", no_country)
         in_hpc = [c for c in codes if c in self.hnrp_years]
         if in_hpc:
-            allocated = sorted(set().union(*(self.years[r.id] for r in good)))
+            allocated = sorted(set().union(*(self.years[r.location_id] for r in good)))
             plan = sorted({y for c in in_hpc for y in self.hnrp_years[c]})
             return done("year_mismatch", f"HPC has {', '.join(in_hpc)} for plan year {', '.join(map(str, plan))}; "
                                          f"the OneGMS location has lines in allocation year "
                                          f"{', '.join(map(str, allocated)) or 'none'}")
         country = self.by_country[a0]
         said = "; ".join(self.hpc_says(c) for c in codes)
-        if all("_" in (h.pcode or "") for h in country):
-            sample = ", ".join(sorted(h.pcode for h in country)[:2])
+        if all("_" in (h.hpc_pcode or "") for h in country):
+            sample = ", ".join(sorted(h.hpc_pcode for h in country)[:2])
             return done("different_codes", f"HPC {iso3} rows use their own area codes (e.g. {sample}), "
                                            f"not admin P-codes. {said}")
-        areas = sorted({(h.disaggregation_location or "").split(">")[0] for h in country})
+        areas = sorted({(h.hpc_location_name or "").split(">")[0] for h in country})
         if parent and norm(parent) not in {norm(a) for a in areas}:
             covers = f"HPC {iso3} HNRP covers {len(areas)} admin1 areas ({', '.join(areas[:8])}), not '{parent}'"
         else:
@@ -157,11 +157,11 @@ class Reference:
             return out
         out["name_check"] = "Name differs"
         first = self.hnrp.get(out["suggested_pcode"].split("|")[0])
-        for h in self.by_country.get(first.admin0_pcode if first else None, []):
-            if h.pcode != first.pcode and norm((h.disaggregation_location or "").split(">")[-1]) == norm(name):
+        for h in self.by_country.get(first.hpc_admin0_pcode if first else None, []):
+            if h.hpc_pcode != first.hpc_pcode and norm((h.hpc_location_name or "").split(">")[-1]) == norm(name):
                 out["name_check"] = "Check P-code"
-                out["reason"] += (f". {first.pcode} is '{out['suggested_name']}', but BDT2 says '{name}', which HPC "
-                                  f"has as {h.pcode} (HNRP IC severity {h.ic_severity})")
+                out["reason"] += (f". {first.hpc_pcode} is '{out['suggested_name']}', but BDT2 says '{name}', which HPC "
+                                  f"has as {h.hpc_pcode} (HNRP IC severity {h.ic_severity})")
                 break
         return out
 

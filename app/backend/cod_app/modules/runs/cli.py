@@ -69,19 +69,51 @@ def refresh_country_crosswalk_cmd():
 
 @cod_cli.command("sync-pcode-master")
 @click.option("--iso3", multiple=True, help="country to load, repeatable (default: every COD country)")
-@click.option("--latest-only", is_flag=True, help="only the current HDX version, skip the source.coop history")
-def sync_pcode_master_cmd(iso3: tuple[str, ...], latest_only: bool):
-    """Load pcodeppl_cod_pcode_master: latest P-codes from HDX, older versions from source.coop."""
+@click.option("--latest-only", is_flag=True, help="only the current HDX version, never ask source.coop")
+@click.option("--refresh-history", is_flag=True,
+              help="load the source.coop history again (default: only for countries that have none yet)")
+@click.option("--force", is_flag=True, help="download the HDX files even when they did not change")
+def sync_pcode_master_cmd(iso3: tuple[str, ...], latest_only: bool, refresh_history: bool, force: bool):
+    """Update pcodeppl_cod_pcode_master: latest P-codes from HDX (only files that changed), older versions from
+    source.coop (only once per country). Only what differs is written (SCD2)."""
     from ..cod.pcode_master import sync_pcode_master
-    result = sync_pcode_master(list(iso3) or None, history=not latest_only, progress=click.echo)
+    result = sync_pcode_master(list(iso3) or None, history=not latest_only, progress=click.echo,
+                               refresh_history=refresh_history, force=force)
     _echo({k: v for k, v in result.items() if k != "failed"})
     for country, error in result["failed"].items():
         click.echo(f"FAILED {country}: {error}")
 
 
+@cod_cli.command("freeze-legacy-cod")
+@click.argument("raw_folder", type=click.Path(exists=True, file_okay=False))
+def freeze_legacy_cod_cmd(raw_folder: str):
+    """Keep the legacy COD reference in the database, from a folder with the last old-format HDX files
+    (global_pcodes.csv.gz, global_admin_boundaries_metadata_historic.csv; e.g. output/runs/20261208_195814/raw):
+    the version table and the admin levels source.coop lacks. The pipeline reads these instead of HDX."""
+    from ..cod.legacy_cod import freeze_legacy_cod
+    with acting_as("cli:freeze-legacy-cod"):
+        result = freeze_legacy_cod(Path(raw_folder))
+        db.session.commit()
+    gaps = result.pop("levels_not_on_sourcecoop")
+    _echo(result)
+    click.echo(f"{len(gaps)} admin levels not on source.coop, kept from HDX: {', '.join(gaps)}")
+
+
+@cod_cli.command("import-change-table")
+@click.argument("folder", type=click.Path(exists=True, file_okay=False))
+def import_change_table_cmd(folder: str):
+    """Store the version pairs of a change-table folder (output/cod_change_<ts>/) in pcodeppl_cod_change_pairs, so that
+    pipeline runs reuse them instead of computing them. Pairs already stored are skipped."""
+    from ..cod.change_pairs import import_folder
+    with acting_as("cli:import-change-table"):
+        result = import_folder(Path(folder))
+        db.session.commit()
+    _echo({k: (len(v) if k == "pair_ids" else v) for k, v in result.items()})
+
+
 @cod_cli.command("rebuild-diffs")
 def rebuild_diffs_cmd():
-    """Recompute previous_run_id and the stored diff of every run."""
+    """Recompute previous_run_id and the stored difference counts of every run."""
     from .diff import store_diff
     from .models import Run
     for run in db.session.execute(db.select(Run).order_by(Run.id)).scalars().all():
@@ -93,9 +125,21 @@ def rebuild_diffs_cmd():
     db.session.commit()
 
 
+@cod_cli.command("refresh-hpc-match")
+def refresh_hpc_match_cmd():
+    """Refill the onegms_* columns of pcodeppl_hpc from the latest run (runs and HPC syncs do this themselves)."""
+    from ..hpc.matching import refresh_hpc_match
+    from .service import latest_run_id
+    run_id = latest_run_id()
+    if not run_id:
+        raise click.ClickException("no successful run yet")
+    _echo({"run_id": run_id, **refresh_hpc_match(run_id)})
+    db.session.commit()
+
+
 @cod_cli.command("rebuild-lines")
 def rebuild_lines_cmd():
-    """Clear the SCD2 master tables (OneGMS lines, HPC) and replay every run in order from its folder."""
+    """Clear the SCD2 master tables (locations, OneGMS lines, HPC) and replay every run in order from its folder."""
     try:
         for run_id, info in rebuild_lines():
             click.echo(f"{run_id}: {info}")
@@ -106,17 +150,18 @@ def rebuild_lines_cmd():
 @cod_cli.command("reset-data")
 @click.option("--yes", is_flag=True, help="confirm")
 def reset_data_cmd(yes: bool):
-    """Delete every loaded row (runs, locations, master tables, COD reference). The schema stays.
+    """Delete every loaded row (runs, locations, master tables, COD versions). The schema stays;
+    pcodeppl_cod_pcode_master, pcodeppl_country_crosswalk and the change-table pairs are kept: they are reference data
+    that took long to load or compute.
     Only runs from old CSV run folders can be loaded again (`flask cod ingest-all`); runs the pipeline wrote
     directly to the database are gone for good."""
     if not yes:
         raise click.UsageError("this deletes all ingested data; pass --yes")
-    from ..cod.models import CodChange, CodChangeBuild, CodPcode, CodVersion
+    from ..cod.models import CodChange, CodChangePair, CodVersion
     from ..hpc.models import HpcSeverity
-    from ..locations.models import Location, LocationCandidate, LocationResult, OnegmsLocation
-    from .models import Run, RunDiff, RunStep, TemplateVersion
-    for model in (LocationCandidate, RunDiff, LocationResult, OnegmsLocation, TemplateVersion, RunStep, Run,
-                  Location, HpcSeverity, CodChange, CodChangeBuild, CodPcode, CodVersion):
+    from ..locations.models import LocationMaster, OnegmsLocation
+    from .models import Run, TemplateVersion
+    for model in (LocationMaster, OnegmsLocation, TemplateVersion, Run, HpcSeverity, CodVersion):
         n = db.session.execute(db.delete(model)).rowcount
         click.echo(f"{model.__tablename__}: {n} deleted")
     db.session.commit()

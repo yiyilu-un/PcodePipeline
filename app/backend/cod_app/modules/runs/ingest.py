@@ -2,9 +2,9 @@
 
 load_results(run, RunFrames) takes the run's DataFrames: scripts/run_pipeline.py passes them directly (through
 publish.RunRecorder); ingest_run() reads them from an old run folder written by pipeline versions that produced CSV.
-It writes pcodeppl_onegms_locations_distinct (new identities only), pcodeppl_run_location_results / _candidates,
-pcodeppl_run_template_versions, the COD reference (cod.ingest_cod), the SCD2 master tables (ingest_lines) and the
-diff against the previous full run (diff).
+It writes the SCD2 master tables (pcodeppl_onegms_location_master here; the OneGMS lines and HPC in ingest_lines),
+pcodeppl_run_template_versions, the COD reference (cod.ingest_cod) and the difference counts against the previous full
+run (diff).
 """
 from __future__ import annotations
 
@@ -16,20 +16,19 @@ from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import and_, delete, insert, select, update
 
 from ...extensions import db
+from ...orm import scd2
 from ...orm.base import utcnow
-from ..locations.models import Location, LocationCandidate, LocationResult
+from ..locations.models import LocationMaster
 from .diff import expected_previous, relink_all, store_diff
-from .models import Run, RunDiff, RunStep, TemplateVersion
+from .models import Run, TemplateVersion
 
 # extract_onegms_distinct_locations.KEY
 KEY = ["PooledFundId", "LocationMappedCode", "LocationName", "LocationLongitude", "LocationLatitude",
        "LocationPCode", "adminLevel"]
 MULTI = ["new_code", "new_name", "relationship_class", "match_method", "a_in_b", "b_in_a", "similarity"]
-HASHED = ["OneGMS_PCode_Upgraded", "COD_SourceVersion", "COD_LatestVersion", "COD_OldPCode", "old_name", *MULTI,
-          "COD_SplitPCode", "COD_SplitName", "COD_SplitMethod", "COD_ManualReview"]
 
 # COD_ManualReview text (map_onegms_pcodes_to_latest.map_distinct, resolve_splits.resolve) -> reason code.
 # Order matters: first match per "; "-separated part wins.
@@ -200,9 +199,9 @@ def suggestion(r: dict, cands: list[dict]) -> tuple[str, str]:
     """The single latest P-code the pipeline proposes: the split resolved by map point, else the only candidate."""
     if r.get("COD_SplitPCode"):
         return r["COD_SplitPCode"], r.get("COD_SplitName", "")
-    codes = list(dict.fromkeys(c["new_code"] for c in cands if c["new_code"]))
+    codes = list(dict.fromkeys(c["cod_new_pcode"] for c in cands if c["cod_new_pcode"]))
     if len(codes) == 1:
-        name = next(c["new_name"] for c in cands if c["new_code"] == codes[0])
+        name = next(c["cod_new_location_name"] for c in cands if c["cod_new_pcode"] == codes[0])
         return codes[0], name
     return "", ""
 
@@ -215,7 +214,7 @@ def candidates(r: dict) -> list[dict]:
     for i in range(n):
         if not get("new_code", i) and not get("relationship_class", i):
             continue
-        out.append({"seq": i, "new_code": get("new_code", i) or None, "new_name": get("new_name", i) or None,
+        out.append({"cod_new_pcode": get("new_code", i) or None, "cod_new_location_name": get("new_name", i) or None,
                     "relationship_class": get("relationship_class", i) or None,
                     "a_in_b": _float(get("a_in_b", i)), "b_in_a": _float(get("b_in_a", i)),
                     "similarity": _float(get("similarity", i))})
@@ -247,9 +246,8 @@ class RunFrames:
     levels: pd.DataFrame | None = None              # every OneGMS line + OneGMS_* columns (step 3)
     mapped: pd.DataFrame | None = None              # OneGMS lines + COD_ManualReview (step 6), for review counts
     versions: pd.DataFrame | None = None            # COD version table (step 2)
-    pcodes: pd.DataFrame | None = None              # COD P-codes per version (step 4)
-    global_pcodes: pd.DataFrame | None = None       # HDX global_pcodes (parents of the latest P-codes)
-    change_dir: Path | None = None                  # change-table folder used (step 3c)
+    change_dir: Path | None = None                  # change-table folder of an old run (stored on loading)
+    change_pair_ids: list[int] | None = None        # the stored change-table pairs the run used (step 3c)
     template_versions: pd.DataFrame | None = None   # COD version per template (step 5)
     hpc: pd.DataFrame | None = None                 # HPC / JIAF severity (step 7)
 
@@ -260,18 +258,13 @@ def _str(df: pd.DataFrame | None) -> pd.DataFrame | None:
 
 def _delete_run(run: Run) -> None:
     s = db.session
-    result_ids = select(LocationResult.id).where(LocationResult.run_id == run.id)
-    s.execute(delete(LocationCandidate).where(LocationCandidate.result_id.in_(result_ids)))
-    s.execute(delete(LocationResult).where(LocationResult.run_id == run.id))
-    s.execute(delete(RunDiff).where(RunDiff.run_id == run.id))
     s.execute(delete(TemplateVersion).where(TemplateVersion.run_id == run.id))
-    s.execute(delete(RunStep).where(RunStep.run_id == run.id))
     s.delete(run)
     s.flush()
 
 
 def apply_manifest(run: Run, manifest: dict, run_dir: Path | None) -> None:
-    """Run metadata and steps from the run manifest (scripts/run_pipeline.py: Run.manifest)."""
+    """Run metadata from the run manifest (scripts/run_pipeline.py: Run.manifest)."""
     params = manifest.get("parameters", {})
     run.status = manifest.get("status") or "running"
     run.started_at = _dt(manifest.get("started"))
@@ -285,50 +278,10 @@ def apply_manifest(run: Run, manifest: dict, run_dir: Path | None) -> None:
     run.is_full = not params.get("fund") and not params.get("iso3")
     if run.lines_loaded is None:
         run.lines_loaded = False
-    db.session.execute(delete(RunStep).where(RunStep.run_id == run.id))
-    for i, st in enumerate(manifest.get("steps", [])):
-        details = {k: v for k, v in st.items() if k not in ("step", "status", "rows", "seconds")}
-        db.session.add(RunStep(run_id=run.id, seq=i, step=str(st.get("step", ""))[:200], status=st.get("status"),
-                               rows=_int(st.get("rows")), seconds=_float(st.get("seconds")),
-                               details_json=json.dumps(details, ensure_ascii=False, default=str)))
 
 
-def _refresh_parents(seen: pd.DataFrame, run_id: str) -> None:
-    """Locations seen again: take this run's OneGMS parent when it differs, unless a newer run already saw the
-    location (loading an old run folder must not overwrite a newer parent). Run folders without the parent columns
-    leave the stored parent unchanged."""
-    if seen.empty or not ((seen["ParentPCode"] != "") | (seen["ParentName"] != "")).any():
-        return
-    stored = {i: (p, n, last) for i, p, n, last in db.session.execute(
-        select(Location.id, Location.parent_pcode, Location.parent_name, Location.last_seen_run_id))}
-    rows = []
-    for loc_id, pc, pn in zip(seen["location_id"], seen["ParentPCode"], seen["ParentName"]):
-        old_pc, old_pn, last = stored[int(loc_id)]
-        new_pc, new_pn = pc or None, pn or None
-        if (last is None or last <= run_id) and (old_pc, old_pn) != (new_pc, new_pn):
-            rows.append({"id": int(loc_id), "parent_pcode": new_pc, "parent_name": new_pn})
-    for chunk in _chunks(rows):
-        db.session.execute(update(Location), chunk)
-
-
-def _refresh_years(seen: pd.DataFrame, run_id: str) -> None:
-    """Locations seen again: take this run's allocation years, unless a newer run already saw the location."""
-    stored = {i: (y, last) for i, y, last in db.session.execute(
-        select(Location.id, Location.allocation_year, Location.last_seen_run_id))}
-    rows = []
-    for loc_id, years in zip(seen["location_id"], seen["allocation_year"]):
-        old, last = stored[int(loc_id)]
-        if (last is None or last <= run_id) and old != (years[:200] or None):
-            rows.append({"id": int(loc_id), "allocation_year": years[:200] or None})
-    for chunk in _chunks(rows):
-        db.session.execute(update(Location), chunk)
-
-
-def load_results(run: Run, f: RunFrames, kept_masters: dict | None = None) -> dict:
-    """Write what one run produced: location identities, results + candidates, template versions, COD reference,
-    SCD2 master tables (OneGMS lines, HPC), the diff against the previous run. Does not commit."""
-    session = db.session
-    run_id = run.id
+def prepare_dist(run_id: str, f: RunFrames) -> tuple[pd.DataFrame, pd.DataFrame | None, pd.DataFrame | None]:
+    """(distinct locations with key_hash / line_count / budget_amount / allocation_year, OneGMS lines, line keys)."""
     dist = _str(f.dist).copy()
     missing = [c for c in REQUIRED if c not in dist]
     if missing:
@@ -336,12 +289,11 @@ def load_results(run: Run, f: RunFrames, kept_masters: dict | None = None) -> di
     for c in OPTIONAL:
         if c not in dist:
             dist[c] = ""
-    levels, mapped = _str(f.levels), _str(f.mapped)
-    for df in (levels, mapped):
-        if df is not None:
-            for c in ("OneGMS_AdminLevel", "OneGMS_PCode", "OneGMS_locationName", "COD_ManualReview"):
-                if c not in df:
-                    df[c] = ""
+    levels = _str(f.levels)
+    if levels is not None:
+        for c in ("OneGMS_AdminLevel", "OneGMS_PCode", "OneGMS_locationName"):
+            if c not in levels:
+                levels[c] = ""
 
     keys = line_keys(levels) if levels is not None else None
     dist["key_hash"] = [key_hash(v) for v in dist[KEY].itertuples(index=False, name=None)]
@@ -355,6 +307,91 @@ def load_results(run: Run, f: RunFrames, kept_masters: dict | None = None) -> di
     dist["line_count"] = dist["line_count"].fillna(0).astype(int)
     dist["budget_amount"] = dist["budget_amount"].fillna(0.0).round(2)
     dist["allocation_year"] = dist["allocation_year"].fillna("")
+    return dist, levels, keys
+
+
+def location_ids() -> dict[str, int]:
+    """key_hash -> location_id of every location ever seen."""
+    M = LocationMaster
+    return dict(db.session.execute(select(M.key_hash, M.location_id).distinct()).all())
+
+
+def load_locations(run: Run, dist: pd.DataFrame) -> dict:
+    """Merge the run's locations into pcodeppl_onegms_location_master. A partial run touches only its own funds
+    (--fund) or countries (--iso3: it lists every fund but maps only those countries). The caller checks
+    is_out_of_order first."""
+    M = LocationMaster
+    params = json.loads(run.params_json or "{}")
+    scope = []
+    if params.get("fund"):
+        funds = sorted({i for i in (_int(v) for v in dist["PooledFundId"]) if i is not None})
+        scope.append(M.pooled_fund_id.in_(funds))
+    if params.get("iso3"):
+        isos = sorted({str(x).upper() for x in params["iso3"]})
+        scope.append(M.iso3.in_(isos))
+        dist = dist[dist["ISO3"].str.upper().isin(isos)]
+
+    ids = location_ids()
+    next_id = max(ids.values(), default=0) + 1
+    rows, n_new, n_candidates = [], 0, 0
+    for r in dist.to_dict("records"):
+        cands = candidates(r)
+        n_candidates += len(cands)
+        code, name = suggestion(r, cands)
+        location_id = ids.get(r["key_hash"])
+        if location_id is None:
+            location_id, next_id, n_new = next_id, next_id + 1, n_new + 1
+        row = {
+            "location_id": location_id, "key_hash": r["key_hash"],
+            "pooled_fund_id": _int(r["PooledFundId"]), "pooled_fund_name": r["PooledFundName"],
+            "iso3": r["ISO3"][:3] or None, "location_mapped_code": r["LocationMappedCode"],
+            "admin_level": _int(r["adminLevel"]), "onegms_pcode": r["LocationPCode"],
+            "onegms_location_name": r["LocationName"], "longitude": r["LocationLongitude"],
+            "latitude": r["LocationLatitude"], "onegms_parent_pcode": r["ParentPCode"] or None,
+            "onegms_parent_location_name": r["ParentName"] or None,
+            "allocation_year": r["allocation_year"][:200] or None,
+            "onegms_normalized_pcode": r["OneGMS_PCode_Upgraded"] or None,
+            "onegms_normalized_parent_pcode": r["OneGMS_ParentPCode_Upgraded"] or None,
+            "cod_old_version": r["COD_SourceVersion"] or None, "cod_old_pcode": r["COD_OldPCode"] or None,
+            "cod_old_location_name": first_or_join(r["old_name"]) or None,
+            "cod_new_version": r["COD_LatestVersion"] or None, "cod_new_pcode": code or None,
+            "cod_new_location_name": name or None,
+            "relationship_class": first_or_join(r["relationship_class"]) or None,
+            "match_method": first_or_join(r["match_method"]) or None,
+            "cod_split_pcode": r["COD_SplitPCode"] or None, "cod_split_location_name": r["COD_SplitName"] or None,
+            "cod_split_method": r["COD_SplitMethod"] or None, "n_candidates": len(cands),
+            "cod_candidates_json": json.dumps(cands, ensure_ascii=False) if cands else None,
+            "needs_review": bool(r["COD_ManualReview"]),
+            "review_reasons": ",".join(reason_codes(r["COD_ManualReview"])) or None,
+            "review_text": r["COD_ManualReview"] or None,
+            "line_count": int(r["line_count"]), "budget_amount": float(r["budget_amount"]),
+        }
+        # canonical: one run writes a coordinate as 34.1531947, the next as 34.1531947000
+        row["row_hash"] = scd2.row_hash(_canon(v) for v in row.values())
+        rows.append(row)
+    added, changed, removed = scd2.merge(M, "key_hash", rows, run.id, and_(*scope) if scope else None)
+    return {"new_locations": n_new, "candidates": n_candidates, "location_master": f"+{added} ~{changed} -{removed}"}
+
+
+def _load_run_lines(run: Run, levels: pd.DataFrame | None, keys: pd.DataFrame | None) -> str:
+    """The run's OneGMS lines, each linked to the location of its finest level (call load_locations first)."""
+    from .ingest_lines import load_lines
+    if levels is None:
+        return "no OneGMS lines"
+    key_hashes = pd.Series([key_hash(v) for v in keys[KEY].itertuples(index=False, name=None)], index=keys.index)
+    load_lines(run, levels, key_hashes.map(location_ids()).where(keys["adminLevel"] != ""))
+    return f"lines +{run.lines_added} ~{run.lines_changed} -{run.lines_removed}"
+
+
+def load_results(run: Run, f: RunFrames, kept_masters: dict | None = None) -> dict:
+    """Write what one run produced: the SCD2 master tables (locations, OneGMS lines, HPC), template versions, COD
+    reference, the difference counts against the previous run. Does not commit."""
+    session = db.session
+    run_id = run.id
+    dist, levels, keys = prepare_dist(run_id, f)
+    mapped = _str(f.mapped)
+    if mapped is not None and "COD_ManualReview" not in mapped:
+        mapped["COD_ManualReview"] = ""
 
     run.n_lines = len(levels) if levels is not None else None
     run.n_locations = len(dist)
@@ -364,76 +401,24 @@ def load_results(run: Run, f: RunFrames, kept_masters: dict | None = None) -> di
     session.flush()
     run.previous_run_id = expected_previous(run)
 
-    # ---- location identities
-    known = dict(session.execute(select(Location.key_hash, Location.id)).all())
-    new = dist[~dist["key_hash"].isin(known)]
-    new_rows = [{
-        "key_hash": r["key_hash"], "pooled_fund_id": _int(r["PooledFundId"]), "pooled_fund_name": r["PooledFundName"],
-        "iso3": r["ISO3"][:3] or None, "location_mapped_code": r["LocationMappedCode"],
-        "location_name": r["LocationName"], "longitude": r["LocationLongitude"], "latitude": r["LocationLatitude"],
-        "location_pcode": r["LocationPCode"], "admin_level": _int(r["adminLevel"]),
-        "parent_pcode": r["ParentPCode"] or None, "parent_name": r["ParentName"] or None,
-        "allocation_year": r["allocation_year"][:200] or None,
-        "first_seen_run_id": run_id, "last_seen_run_id": run_id,
-    } for r in new.to_dict("records")]
-    for chunk in _chunks(new_rows):
-        session.execute(insert(Location), chunk)
-    if new_rows:
-        known = dict(session.execute(select(Location.key_hash, Location.id)).all())
-    dist["location_id"] = dist["key_hash"].map(known)
-    _refresh_parents(dist[~dist["key_hash"].isin(new["key_hash"])], run_id)
-    if keys is not None:
-        _refresh_years(dist[~dist["key_hash"].isin(new["key_hash"])], run_id)
-    seen_ids = [int(x) for x in dist.loc[~dist["key_hash"].isin(new["key_hash"]), "location_id"]]
-    for chunk in _chunks(seen_ids, 1000):
-        session.execute(update(Location).where(Location.id.in_(chunk),
-                                               (Location.last_seen_run_id < run_id) | Location.last_seen_run_id.is_(None))
-                        .values(last_seen_run_id=run_id))
-        session.execute(update(Location).where(Location.id.in_(chunk), Location.first_seen_run_id > run_id)
-                        .values(first_seen_run_id=run_id))
-
-    # ---- results + candidates
-    result_rows, cand_by_loc = [], {}
-    for r in dist.to_dict("records"):
-        cands = candidates(r)
-        code, name = suggestion(r, cands)
-        reasons = reason_codes(r["COD_ManualReview"])
-        loc_id = int(r["location_id"])
-        cand_by_loc[loc_id] = cands
-        result_rows.append({
-            "run_id": run_id, "location_id": loc_id,
-            "pcode_upgraded": r["OneGMS_PCode_Upgraded"] or None,
-            "parent_pcode_upgraded": r["OneGMS_ParentPCode_Upgraded"] or None,
-            "source_version": r["COD_SourceVersion"] or None, "latest_version": r["COD_LatestVersion"] or None,
-            "old_pcode": r["COD_OldPCode"] or None, "old_name": first_or_join(r["old_name"]) or None,
-            "relationship_class": first_or_join(r["relationship_class"]) or None,
-            "match_method": first_or_join(r["match_method"]) or None,
-            "split_pcode": r["COD_SplitPCode"] or None, "split_name": r["COD_SplitName"] or None,
-            "split_method": r["COD_SplitMethod"] or None,
-            "suggested_pcode": code or None, "suggested_name": name or None, "n_candidates": len(cands),
-            "needs_review": bool(r["COD_ManualReview"]), "review_reasons": ",".join(reasons) or None,
-            "review_text": r["COD_ManualReview"] or None,
-            "line_count": int(r["line_count"]), "budget_amount": float(r["budget_amount"]),
-            "result_hash": _hash(r[c] for c in HASHED),
-        })
-    for chunk in _chunks(result_rows):
-        session.execute(insert(LocationResult), chunk)
-    rid = dict(session.execute(select(LocationResult.location_id, LocationResult.id)
-                               .where(LocationResult.run_id == run_id)).all())
-    cand_rows = [{"result_id": rid[loc], **c} for loc, cs in cand_by_loc.items() for c in cs]
-    for chunk in _chunks(cand_rows):
-        session.execute(insert(LocationCandidate), chunk)
-
-    # ---- COD version per template (step 5)
+    # ---- COD version per template (step 5), COD reference
+    from ..cod.ingest_cod import load_cod_reference
     n_templates = load_template_versions(run_id, _str(f.template_versions))
     session.flush()
+    cod_info = load_cod_reference(_str(f.versions), run_id)
+    from ..cod.change_pairs import import_folder, mark_used
+    pair_ids = f.change_pair_ids
+    if pair_ids is None and f.change_dir is not None:   # an old run folder: store its change table first
+        stored = import_folder(f.change_dir)
+        pair_ids = stored["pair_ids"]
+        cod_info.update({"change_pairs_added": stored["pairs_added"], "change_rows_added": stored["rows_added"]})
+    if pair_ids:
+        mark_used(pair_ids, run_id)
+    cod_info["change_pairs"] = len(pair_ids or [])
 
-    # ---- COD reference, SCD2 master tables, diff
-    from ..cod.ingest_cod import load_cod_reference
-    from .ingest_lines import is_out_of_order, load_hpc, load_lines
-    run.change_build_id, cod_info = load_cod_reference(_str(f.versions), _str(f.pcodes), _str(f.global_pcodes),
-                                                       f.change_dir, run_id)
-
+    # ---- SCD2 master tables
+    from .ingest_lines import is_out_of_order, load_hpc
+    location_info = {"new_locations": 0, "candidates": 0, "location_master": "not loaded"}
     if kept_masters is not None:
         for k, v in kept_masters.items():
             setattr(run, k, v)
@@ -442,24 +427,25 @@ def load_results(run: Run, f: RunFrames, kept_masters: dict | None = None) -> di
         run.lines_loaded = False
         masters_info = "skipped: older than the newest loaded run (flask cod rebuild-lines)"
     else:
-        if levels is not None:
-            key_hashes = pd.Series([key_hash(v) for v in keys[KEY].itertuples(index=False, name=None)],
-                                   index=keys.index)
-            load_lines(run, levels, key_hashes.map(known).where(keys["adminLevel"] != ""))
+        location_info = load_locations(run, dist)
+        masters_info = _load_run_lines(run, levels, keys)
         if f.hpc is not None:
             load_hpc(run, _str(f.hpc))
-        run.lines_loaded = levels is not None or f.hpc is not None
-        masters_info = (f"lines +{run.lines_added} ~{run.lines_changed} -{run.lines_removed}"
-                        if levels is not None else "no OneGMS lines")
-        if f.hpc is not None:
             masters_info += f"; hpc +{run.hpc_added} ~{run.hpc_changed} -{run.hpc_removed}"
+        run.lines_loaded = True
 
     session.flush()
+    # the HPC table shows the match of the newest run (this run's status only becomes ok after this function)
+    from ..hpc.matching import refresh_hpc_match
+    from .service import latest_run_id
+    if run_id >= (latest_run_id() or ""):
+        match_info = refresh_hpc_match(run_id)
+        if f.hpc is not None:
+            masters_info += f"; hpc matched {match_info['hpc_matched']}"
     diff = store_diff(run)
     relinked = [r for r in relink_all() if r != run_id]
-    return {"run_id": run_id, "previous_run_id": run.previous_run_id, "locations": len(dist),
-            "new_locations": len(new_rows), "locations_review": run.n_locations_review, "lines": run.n_lines,
-            "candidates": len(cand_rows), "templates": n_templates,
+    return {"run_id": run_id, "previous_run_id": run.previous_run_id, "locations": len(dist), **location_info,
+            "locations_review": run.n_locations_review, "lines": run.n_lines, "templates": n_templates,
             "diff": (f"+{diff['added']} -{diff['removed']} ~{diff['changed']} "
                      f"(mapping {diff['mapping_changed']}, review resolved {diff['review_resolved']}, "
                      f"new review {diff['review_new']})") if diff else "no previous run",
@@ -498,11 +484,9 @@ def read_run_folder(run_dir: Path) -> RunFrames:
     if not dist_path.exists():
         raise ValueError(f"run {run_dir.name} has no curated/onegms_distinct_locations.csv (older pipeline version)")
     opt = lambda rel: _read(run_dir / rel) if (run_dir / rel).exists() else None  # noqa: E731
-    gp = run_dir / "raw" / "global_pcodes.csv.gz"
     return RunFrames(
         dist=_read(dist_path), levels=read_levels(run_dir), mapped=opt("curated/onegms_cod_mapped.csv"),
-        versions=opt("staged/cod_versions.csv"), pcodes=opt("staged/cod_pcodes.csv"),
-        global_pcodes=pd.read_csv(gp, dtype=str, keep_default_na=False, na_filter=False) if gp.exists() else None,
+        versions=opt("staged/cod_versions.csv"),
         template_versions=opt("curated/location_master_year_cod_versions.csv"), hpc=opt("raw/hpc.csv"),
     )
 
@@ -550,32 +534,41 @@ def rebuild_lines() -> list[tuple[str, str]]:
     """Clear the SCD2 master tables and replay every run in order from its folder (after loading old run folders
     out of order). Refused when a run's data exists only in the database (runs written directly by the pipeline):
     their history cannot be replayed from files."""
-    from .ingest_lines import MASTER_MODELS, load_hpc, load_lines
+    from .ingest_lines import MASTER_MODELS, load_hpc
     session = db.session
     runs = session.execute(select(Run).order_by(Run.id)).scalars().all()
-    no_files = [r.id for r in runs if r.lines_loaded and read_levels(Path(r.run_dir or "")) is None]
+    folders: dict[str, Path] = {}
+    for run in runs:
+        run_dir = Path(run.run_dir or "")
+        if (run_dir / "curated" / "onegms_distinct_locations.csv").exists() and read_levels(run_dir) is not None:
+            folders[run.id] = run_dir
+    no_files = [r.id for r in runs if r.lines_loaded and r.id not in folders]
     if no_files:
         raise ValueError(f"cannot rebuild: runs {', '.join(no_files)} have no files to replay")
     for model in MASTER_MODELS:
         session.execute(delete(model))
     session.execute(update(Run).values(**{k: (False if k == "lines_loaded" else None) for k in MASTER_COUNTS}))
-    known = dict(session.execute(select(Location.key_hash, Location.id)).all())
     out = []
     for run in runs:
-        run_dir = Path(run.run_dir or "")
-        levels = read_levels(run_dir)
-        if levels is None:
-            out.append((run.id, "no onegms_locations_levels.csv"))
+        if run.id not in folders:
+            out.append((run.id, "no files to replay"))
             continue
-        keys = line_keys(levels)
-        key_hashes = pd.Series([key_hash(v) for v in keys[KEY].itertuples(index=False, name=None)], index=keys.index)
-        load_lines(run, levels, key_hashes.map(known).where(keys["adminLevel"] != ""))
-        info = f"lines +{run.lines_added} ~{run.lines_changed} -{run.lines_removed}"
-        if (run_dir / "raw" / "hpc.csv").exists():
-            load_hpc(run, _read(run_dir / "raw" / "hpc.csv"))
+        f = read_run_folder(folders[run.id])
+        dist, levels, keys = prepare_dist(run.id, f)
+        load_locations(run, dist)
+        info = _load_run_lines(run, levels, keys)
+        if f.hpc is not None:
+            load_hpc(run, f.hpc)
             info += f"; hpc +{run.hpc_added} ~{run.hpc_changed} -{run.hpc_removed}"
         run.lines_loaded = True
         session.flush()
         out.append((run.id, info))
+    for run in runs:
+        store_diff(run)
+    from ..hpc.matching import refresh_hpc_match
+    from .service import latest_run_id
+    newest = latest_run_id()
+    if newest:
+        refresh_hpc_match(newest)
     session.commit()
     return out

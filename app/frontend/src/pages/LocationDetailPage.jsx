@@ -17,44 +17,44 @@ export default function LocationDetailPage() {
 
   return (
     <div className="page">
-      <div className="crumbs"><Link to="/locations">Locations</Link> / {l.location_name}</div>
-      <h1>{l.location_name} <span className="muted small">admin{l.admin_level}</span></h1>
+      <div className="crumbs"><Link to="/locations">Locations</Link> / {l.onegms_location_name}</div>
+      <h1>{l.onegms_location_name} <span className="muted small">admin{l.admin_level}</span></h1>
       <p className="lead">
-        {l.pooled_fund_name} ({l.iso3}) · template {l.location_mapped_code} · OneGMS P-code <code>{l.location_pcode}</code>
+        {l.pooled_fund_name} ({l.iso3}) · template {l.location_mapped_code} · OneGMS P-code <code>{l.onegms_pcode}</code>
         {l.longitude && <> · {l.latitude}, {l.longitude}</>}
       </p>
 
       <div className="grid2">
         <section className="card">
-          <h2>OneGMS (as used in run {runLabel(cur.run_id)})</h2>
+          <h2>OneGMS (as of run {runLabel(l.run_id)})</h2>
           <dl className="kv">
-            <dt>OneGMS normalized P-code</dt><dd><code>{cur.pcode_upgraded}</code></dd>
-            <dt>OneGMS parent</dt><dd>{l.parent_pcode || l.parent_name
-              ? <>{l.parent_name || '–'} <code>{l.parent_pcode}</code></>
+            <dt>OneGMS normalized P-code</dt><dd><code>{cur.onegms_normalized_pcode}</code></dd>
+            <dt>OneGMS parent</dt><dd>{l.onegms_parent_pcode || l.onegms_parent_location_name
+              ? <>{l.onegms_parent_location_name || '–'} <code>{l.onegms_parent_pcode}</code></>
               : <span className="muted">– (admin1)</span>}</dd>
-            <dt>OneGMS normalized parent P-code</dt><dd>{cur.parent_pcode_upgraded ? <code>{cur.parent_pcode_upgraded}</code> : '–'}</dd>
-            <dt>Source COD version</dt><dd>{cur.source_version || '–'}</dd>
-            <dt>Name in source COD</dt><dd>{cur.old_name || '–'}</dd>
+            <dt>OneGMS normalized parent P-code</dt><dd>{cur.onegms_normalized_parent_pcode ? <code>{cur.onegms_normalized_parent_pcode}</code> : '–'}</dd>
+            <dt>Source COD version</dt><dd>{cur.cod_old_version || '–'}</dd>
+            <dt>Name in source COD</dt><dd>{cur.cod_old_location_name || '–'}</dd>
             <dt>Lines</dt><dd>{num(cur.line_count)}</dd>
             <dt>Review</dt><dd><ReasonChips codes={cur.review_reasons} /></dd>
           </dl>
           {cur.review_text && <p className="review-text">{cur.review_text}</p>}
         </section>
         <section className="card">
-          <h2>Latest COD {cur.latest_version}</h2>
+          <h2>Latest COD {cur.cod_new_version}</h2>
           <dl className="kv">
             <dt>COD change</dt><dd>{cur.relationship_class || '–'} {cur.match_method && <span className="muted">({cur.match_method})</span>}</dd>
-            <dt>Final suggested P-code (COD)</dt><dd>{cur.suggested_pcode ? <code>{cur.suggested_pcode}</code> : '–'}</dd>
-            <dt>Final suggested name (COD)</dt><dd>{cur.suggested_name || '–'}</dd>
-            {cur.split_method && <><dt>Split placed by</dt><dd>{cur.split_method}</dd></>}
+            <dt>Final suggested P-code (COD)</dt><dd>{cur.cod_new_pcode ? <code>{cur.cod_new_pcode}</code> : '–'}</dd>
+            <dt>Final suggested name (COD)</dt><dd>{cur.cod_new_location_name || '–'}</dd>
+            {cur.cod_split_method && <><dt>Split placed by</dt><dd>{cur.cod_split_method}</dd></>}
           </dl>
           {cur.candidates.length > 0 && (
             <table className="mini wide">
               <thead><tr><th>COD candidate P-code</th><th>COD name</th><th>COD change</th><th className="num">old in new</th><th className="num">new in old</th><th className="num">Similarity</th></tr></thead>
               <tbody>
                 {cur.candidates.map((c, i) => (
-                  <tr key={i} className={c.new_code === cur.suggested_pcode ? 'hl' : ''}>
-                    <td><code>{c.new_code || '–'}</code></td><td>{c.new_name}</td><td>{c.relationship_class}</td>
+                  <tr key={i} className={c.cod_new_pcode === cur.cod_new_pcode ? 'hl' : ''}>
+                    <td><code>{c.cod_new_pcode || '–'}</code></td><td>{c.cod_new_location_name}</td><td>{c.relationship_class}</td>
                     <td className="num">{f3(c.a_in_b)}</td><td className="num">{f3(c.b_in_a)}</td><td className="num">{f3(c.similarity)}</td>
                   </tr>
                 ))}
@@ -65,18 +65,18 @@ export default function LocationDetailPage() {
       </div>
 
       <section className="card">
-        <h2>History across runs</h2>
+        <h2>History <span className="muted small">(one row per change)</span></h2>
         <table className="mini wide">
           <thead>
-            <tr><th>Run</th><th>COD source → latest</th><th>COD change</th><th>Final suggested P-code (COD)</th><th>Review</th><th className="num">Lines</th><th>Changed vs run before</th></tr>
+            <tr><th>Since run</th><th>COD source → latest</th><th>COD change</th><th>Final suggested P-code (COD)</th><th>Review</th><th className="num">Lines</th><th>What changed</th></tr>
           </thead>
           <tbody>
             {history.map((h) => (
-              <tr key={h.run_id}>
-                <td><Link to={`/runs/${h.run_id}`}>{runLabel(h.run_id)}</Link></td>
-                <td>{h.source_version} → {h.latest_version}</td>
+              <tr key={h.valid_from_run_id}>
+                <td><Link to={`/runs/${h.valid_from_run_id}`}>{runLabel(h.valid_from_run_id)}</Link>{h === cur && h.valid_to_run_id && <span className="muted small"> (gone since {runLabel(h.valid_to_run_id)})</span>}</td>
+                <td>{h.cod_old_version} → {h.cod_new_version}</td>
                 <td>{h.relationship_class}</td>
-                <td><code>{h.suggested_pcode}</code></td>
+                <td><code>{h.cod_new_pcode}</code></td>
                 <td><ReasonChips codes={h.review_reasons} /></td>
                 <td className="num">{num(h.line_count)}</td>
                 <td className="small">
@@ -101,10 +101,10 @@ export default function LocationDetailPage() {
             </thead>
             <tbody>
               {data.hpc.rows.map((h) => (
-                <tr key={`${h.plan_year}|${h.pcode}|${h.cluster}`}>
+                <tr key={`${h.plan_year}|${h.hpc_pcode}|${h.cluster}`}>
                   <td>{h.plan_year}</td><td>{h.cluster}</td>
-                  <td><code>{h.pcode}</code> <span className="muted small">{h.new_name}</span></td>
-                  <td className="small">{h.disaggregation_location}</td><td className="num">{h.adm_level}</td>
+                  <td><code>{h.hpc_pcode}</code> <span className="muted small">{h.cod_new_location_name}</span></td>
+                  <td className="small">{h.hpc_location_name}</td><td className="num">{h.adm_level}</td>
                   <td className="num">{h.severity ?? ''}</td><td className="num">{h.ic_severity ?? ''}</td>
                   <td className="num">{num(h.people_in_need)}</td><td className="num">{num(h.people_targeted)}</td><td className="num">{num(h.people_reached)}</td>
                 </tr>
